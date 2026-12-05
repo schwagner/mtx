@@ -18,3 +18,6 @@ slk-debug.log
 # Editor swap files (vim sessions over PTY leave these behind; one was
 # committed by a `git add -A` that swept it in).
 *.swp
+
+# go build ./cmd/mtx output
+/mtx
