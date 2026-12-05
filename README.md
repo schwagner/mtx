@@ -130,6 +130,7 @@ leaves on the first. In normal mode:
 | `u` `Ctrl+R` `.` | undo, redo, repeat |
 | `Enter` | send (or save an edit), as in insert mode |
 | `Ctrl+E` | edit in `$EDITOR` |
+| terminal paste | inserts before the cursor and stays in normal mode (`u` undoes it) |
 
 Not yet: visual mode, named registers and the system clipboard (`"+y`),
 `:` commands inside the composer.
