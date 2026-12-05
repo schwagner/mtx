@@ -161,3 +161,30 @@ func TestComposeNormal_ViewKeepsComposerFocused(t *testing.T) {
 		t.Fatalf("status label = %q", ModeComposeNormal.String())
 	}
 }
+
+// A dialog that arrives while the user is in vi normal mode in a
+// non-empty composer waits, as it does in insert mode, and the second
+// Esc (back to navigation) opens it.
+func TestComposeNormal_DialogWaitsThenOpensOnLeave(t *testing.T) {
+	a, _ := actionApp(t, nil)
+	a.SetComposeVimMode(true)
+	a.SetMode(ModeInsert)
+	a.compose.SetValue("half a thought")
+	pressKey(t, a, keyCode(tea.KeyEscape)) // to vi normal mode
+	if a.mode != ModeComposeNormal {
+		t.Fatalf("mode = %v, want ModeComposeNormal", a.mode)
+	}
+
+	arrive(t, a, mentionEphemeral(ephTS))
+	if a.mode != ModeComposeNormal || a.confirmPrompt.IsVisible() {
+		t.Fatal("the dialog must not interrupt vi editing")
+	}
+
+	pressKey(t, a, keyCode(tea.KeyEscape)) // leave the composer
+	if !dialogShows(a, "[2] Dismiss") {
+		t.Error("leaving vi normal mode should open the waiting dialog")
+	}
+	if a.compose.Value() != "half a thought" {
+		t.Error("the draft must survive")
+	}
+}

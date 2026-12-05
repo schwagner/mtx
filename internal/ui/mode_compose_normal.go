@@ -35,8 +35,7 @@ func handleComposeNormalMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if !target.VimPending() {
 		switch {
 		case k.Code == tea.KeyEscape:
-			a.leaveComposeNormal()
-			return nil
+			return a.leaveComposeNormal()
 		case k.Code == tea.KeyEnter && !mod.Contains(tea.ModShift):
 			return handleInsertMode(a, msg)
 		case k.Code == 'e' && mod == tea.ModCtrl:
@@ -65,13 +64,15 @@ func (a *App) enterComposeNormal() {
 }
 
 // leaveComposeNormal is the second Esc: back to navigation, as Esc
-// from insert mode does without vi mode.
-func (a *App) leaveComposeNormal() {
+// from insert mode does without vi mode, including the recheck for a
+// dialog that waited while the user was typing.
+func (a *App) leaveComposeNormal() tea.Cmd {
 	if a.editing.IsActive() {
 		a.cancelEdit()
-		return
+		return nil
 	}
 	a.exitInsert()
+	return a.tryOpenActionPrompt()
 }
 
 // vimKeyName is the key as vimedit reads it: the typed character, or

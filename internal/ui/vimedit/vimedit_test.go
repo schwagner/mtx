@@ -275,9 +275,11 @@ func TestOutsideEditIsUndoable(t *testing.T) {
 func TestResetDropsHistory(t *testing.T) {
 	var e Editor
 	e.Reset("abc")
-	r := e.Key("x", "abc", 0, 0)
+	if r := e.Key("x", "abc", 0, 0); r.Text != "bc" {
+		t.Fatalf("x on abc = %q, want bc", r.Text)
+	}
 	e.Reset("new")
-	r = e.Key("u", "new", 0, 0)
+	r := e.Key("u", "new", 0, 0)
 	if r.Text != "new" {
 		t.Fatalf("undo after Reset = %q, want new", r.Text)
 	}
