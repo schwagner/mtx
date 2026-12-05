@@ -4,12 +4,8 @@
 // it arrives, and renders itself as a centered lipgloss box over a
 // dimmed backdrop, the same way the other 13 modal packages do.
 //
-// The box chrome (RoundedBorder + overlay.DimmedOverlay) is written
-// directly here rather than through a shared package, because none
-// exists yet: AGENTS.md tracks 11 near-duplicate renderBox
-// implementations awaiting a Phase 4 consolidation. This modal moves
-// onto that shared chrome when it lands and should add no further
-// renderBox/visibleWindow copy in the meantime.
+// The card is drawn through bubbles/chrome (chrome.Frame) and composited
+// with overlay.DimmedOverlay.
 package userprofile
 
 import (
@@ -18,9 +14,17 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
 	"github.com/schwagner/mtx/internal/core"
+	imgpkg "github.com/schwagner/mtx/internal/image"
+	"github.com/schwagner/mtx/internal/slackurl"
 	"github.com/schwagner/mtx/internal/ui/peerstatus"
 )
+
+var _ interface {
+	chrome.Dialog
+	chrome.Boxed
+} = (*Model)(nil)
 
 // Seed is the cached identity the UI already knows about a user before
 // the profile fetch completes: enough to open the dialog and show a
@@ -35,10 +39,12 @@ type Seed struct {
 // custom-status/DND/huddle state, and the clock used for "local time"
 // and status-expiry math.
 type Live struct {
-	Avatar   string // "" = not loaded
-	Presence string // "active" | "away" | "" (unknown -> omitted)
-	Status   peerstatus.Status
-	Now      time.Time // its zone offset is "you"
+	Avatar         string // "" = not loaded
+	AvatarSixelKey string // placement key for AvatarSixel; "" without one
+	AvatarSixel    []byte // the avatar as sixel; empty draws Avatar as half-block
+	Presence       string // "active" | "away" | "" (unknown -> omitted)
+	Status         peerstatus.Status
+	Now            time.Time // its zone offset is "you"
 }
 
 // fetchState is the modal's own small state machine, reset by Open.
@@ -62,7 +68,23 @@ type Model struct {
 	// geometry matches what is on screen (status rows above the
 	// details move the email row).
 	lastLive Live
+	// lastClickTarget names the point hot spot the last ClickAt hit:
+	// clickEmail or clickHuddle, empty on a miss. A hit's onPoint
+	// handler reads it to decide what a click copied.
+	lastClickTarget string
+	// lastSixel is the placement the last ViewOverlay computed for the
+	// avatar's sixel image, in absolute screen coordinates; nil unless
+	// that frame blanked the avatar's cells for the painter. Read by
+	// the App's sixel collector while the modal is open.
+	lastSixel *imgpkg.SixelPaint
 }
+
+// Click target names for lastClickTarget. Exported: the App's modal
+// click router dispatches on them.
+const (
+	ClickTargetEmail  = "email"
+	ClickTargetHuddle = "huddle"
+)
 
 // New creates an empty, hidden modal.
 func New() *Model {
@@ -76,6 +98,7 @@ func (m *Model) Open(s Seed) {
 	m.state = stateLoading
 	m.profile = core.UserProfile{}
 	m.err = nil
+	m.lastClickTarget = ""
 	m.visible = true
 }
 
@@ -92,6 +115,42 @@ func (m *Model) Email() string {
 	}
 	return m.profile.Email
 }
+
+// HuddleURL returns the huddle deep link for the loaded profile's
+// huddle — https://app.slack.com/huddle/<team>/<channel>, the link
+// Slack's own "Copy huddle link" produces. "" while the fetch is
+// pending or failed, when the user is not in a huddle, or when Slack
+// did not send the huddle's channel. The seed's team is the workspace
+// the dialog opened in, which is the team the web client puts in this
+// link too.
+func (m *Model) HuddleURL() string {
+	if m.state != stateLoaded || m.profile.HuddleChannelID == "" {
+		return ""
+	}
+	return slackurl.HuddleURL(m.seed.TeamID, m.profile.HuddleChannelID)
+}
+
+// HuddleLinkOffered reports whether a copy of the huddle link may be
+// offered right now: the same conditions the view uses to draw the
+// row's 📋 — the loaded profile names a huddle channel, and the live
+// status the last frame was drawn with still says the user is in a
+// huddle. A cached profile whose huddle has since ended must not copy
+// its dead link, which is why the live condition gates the action and
+// not just the icon.
+func (m *Model) HuddleLinkOffered() bool {
+	return m.HuddleURL() != "" && m.lastLive.Status.InHuddle(m.lastLive.Now)
+}
+
+// LastClickTarget names the point hot spot the last ClickAt hit
+// (clickEmail or clickHuddle), "" on a miss.
+func (m *Model) LastClickTarget() string { return m.lastClickTarget }
+
+// SixelPaint returns the placement the last ViewOverlay computed for
+// the avatar's sixel image, in absolute screen coordinates (0-based),
+// nil when that frame drew no sixel avatar — no avatar yet, or no
+// sixel bytes (the half-block avatar draws as text instead, and the
+// half-block lines themselves are the panes' fallback shape).
+func (m *Model) SixelPaint() *imgpkg.SixelPaint { return m.lastSixel }
 
 // IsVisible reports whether the modal is showing.
 func (m *Model) IsVisible() bool { return m.visible }
@@ -117,10 +176,15 @@ func (m *Model) SetProfile(teamID, userID string, p core.UserProfile) bool {
 }
 
 // SetError applies a failed fetch, with the same staleness guard as
-// SetProfile.
+// SetProfile. A failure after a profile is already showing (a cached
+// one, whose refresh failed) is consumed and leaves that profile on
+// screen: the error line would say "couldn't load" over data we have.
 func (m *Model) SetError(teamID, userID string, err error) bool {
 	if !m.visible || teamID != m.seed.TeamID || userID != m.seed.UserID {
 		return false
+	}
+	if m.state == stateLoaded {
+		return true
 	}
 	m.err = err
 	m.state = stateFailed

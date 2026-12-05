@@ -48,10 +48,15 @@
 package ui
 
 import (
+	"bytes"
+
 	"charm.land/lipgloss/v2"
 
+	imgpkg "github.com/schwagner/mtx/internal/image"
+	"github.com/schwagner/mtx/internal/ui/compose"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/styles"
+	"github.com/schwagner/mtx/internal/ui/wintree"
 )
 
 // renderMessagesRegion returns the composed messages-region
@@ -63,12 +68,18 @@ func (a *App) renderMessagesRegion(frame panelLayoutFrame, themeVer int64, previ
 	msgWidth := frame.MsgWidth
 	msgBorder := frame.MsgBorder
 
-	msgFocused := a.focusedPanel == PanelMessages && !a.mode.composing()
+	// The pane keeps its focused border in insert mode. The cursor
+	// highlight is hidden separately, below.
+	msgFocused := a.focusedPanel == PanelMessages
 	// Push focus into the messages pane so the selected-message "▌"
 	// border dims when unfocused. MUST happen BEFORE the cache
 	// hit-check (the cache key includes Version, which SetFocused
 	// bumps on a flip).
 	a.messagepane.SetFocused(msgFocused)
+	// Insert mode hides the cursor highlight in this pane. The index
+	// stays, and normal mode paints it again. Unfocused normal mode
+	// still dims it, via SetFocused above.
+	a.messagepane.SetCursorHighlight(!a.mode.composing())
 	composeFocused := a.mode.composing() && a.focusedPanel != PanelThread
 	// Mix the view-mode bit into the layout key so a Channels<->
 	// Threads switch invalidates the cached output (the cache is
@@ -98,8 +109,14 @@ func (a *App) renderMessagesRegion(frame panelLayoutFrame, themeVer int64, previ
 	if a.view == ViewThreads {
 		return a.renderThreadsViewPanel(msgWidth, msgBorder, contentHeight, msgFocused, msgLayoutKey)
 	}
+	if a.view == ViewDrafts {
+		return a.renderDraftsViewPanel(msgWidth, msgBorder, contentHeight, msgFocused, msgLayoutKey)
+	}
 	if a.view == ViewActivity {
 		return a.renderActivityViewPanel(msgWidth, msgBorder, contentHeight, msgFocused, msgLayoutKey)
+	}
+	if a.view == ViewAppHome {
+		return a.renderAppHomePanel(msgWidth, msgBorder, contentHeight, msgFocused, msgLayoutKey)
 	}
 	return a.renderChannelMessagesPanel(msgWidth, msgBorder, contentHeight, msgFocused, composeFocused, msgLayoutKey)
 }
@@ -148,6 +165,31 @@ func (a *App) renderThreadsViewPanel(msgWidth, msgBorder, contentHeight int, msg
 	return out
 }
 
+// renderDraftsViewPanel handles the a.view == ViewDrafts branch: a
+// single bordered panel containing the drafts list, no compose. Cached
+// on draftsView.Version, the same way the Threads list is.
+func (a *App) renderDraftsViewPanel(msgWidth, msgBorder, contentHeight int, msgFocused bool, msgLayoutKey int64) string {
+	a.draftsView.SetFocused(msgFocused)
+	v := a.draftsView.Version()
+	c := &a.renderCache.draftsPanel
+	if c.hit(v, msgWidth, contentHeight, msgLayoutKey) {
+		return c.output
+	}
+	msgBorderStyle := styles.UnfocusedBorder.Width(msgWidth)
+	if msgFocused {
+		msgBorderStyle = styles.FocusedBorder.Width(msgWidth)
+	}
+	msgContentHeight := contentHeight - 2
+	a.layout.SetMsgHeight(msgContentHeight)
+	if msgContentHeight < 3 {
+		msgContentHeight = 3
+	}
+	body := messages.ReapplyBgAfterResets(a.draftsView.View(msgContentHeight, msgWidth-2), messages.BgANSI())
+	out := exactSize(msgBorderStyle.Render(body), msgWidth+msgBorder, contentHeight)
+	c.store(out, v, msgWidth, contentHeight, msgLayoutKey)
+	return out
+}
+
 // renderActivityViewPanel handles the a.view == ViewActivity branch:
 // a single bordered panel containing the Activity feed, no compose /
 // typing row. Mirrors renderThreadsViewPanel but caches on its own
@@ -177,6 +219,15 @@ func (a *App) renderActivityViewPanel(msgWidth, msgBorder, contentHeight int, ms
 		msgContentHeight = 3
 	}
 	avView := a.activityView.View(msgContentHeight, msgWidth-2)
+	if flushes := a.activityView.Flushes(); len(flushes) > 0 {
+		var buf bytes.Buffer
+		for _, fl := range flushes {
+			_ = fl(&buf)
+		}
+		if buf.Len() > 0 {
+			_, _ = imgpkg.KittyOutput.Write(buf.Bytes())
+		}
+	}
 	avView = messages.ReapplyBgAfterResets(avView, messages.BgANSI())
 	out := exactSize(
 		msgBorderStyle.Render(avView),
@@ -186,7 +237,41 @@ func (a *App) renderActivityViewPanel(msgWidth, msgBorder, contentHeight int, ms
 	return out
 }
 
-// renderChannelMessagesPanel handles the a.view == ViewChannels
+// renderAppHomePanel handles the a.view == ViewAppHome branch: a single
+// bordered panel drawing the app DM's Home tab, no compose / typing row.
+// Mirrors renderActivityViewPanel but caches on its own panelCache slot
+// (renderCache.appHomePanel) keyed on appHome.Version.
+//
+// The Block Kit host context comes from the channel pane's draft
+// context: the Home tab is not a message, but it needs the same mention
+// names and Block Kit rendering, and the draft context is the pane's
+// image-free one.
+func (a *App) renderAppHomePanel(msgWidth, msgBorder, contentHeight int, msgFocused bool, msgLayoutKey int64) string {
+	ahVersion := a.appHome.Version()
+	c := &a.renderCache.appHomePanel
+	if c.hit(ahVersion, msgWidth, contentHeight, msgLayoutKey) {
+		return c.output
+	}
+	msgBorderStyle := styles.UnfocusedBorder.Width(msgWidth)
+	if msgFocused {
+		msgBorderStyle = styles.FocusedBorder.Width(msgWidth)
+	}
+	msgContentHeight := contentHeight - 2
+	a.layout.SetMsgHeight(msgContentHeight)
+	if msgContentHeight < 3 {
+		msgContentHeight = 3
+	}
+	ctx := a.appBlocksRenderContext()
+	ahView := a.appHome.View(msgContentHeight, msgWidth-2, ctx)
+	ahView = messages.ReapplyBgAfterResets(ahView, messages.BgANSI())
+	out := exactSize(
+		msgBorderStyle.Render(ahView),
+		msgWidth+msgBorder, contentHeight,
+	)
+	c.store(out, ahVersion, msgWidth, contentHeight, msgLayoutKey)
+	return out
+}
+
 // branch: messages pane + typing row + compose box, with the
 // split-cache pattern described in the file header.
 //
@@ -197,22 +282,41 @@ func (a *App) renderActivityViewPanel(msgWidth, msgBorder, contentHeight int, ms
 // .BorderTop(true).BorderLeft(true).BorderRight(true). Without
 // these the entire panel renders without any border at all.
 func (a *App) renderChannelMessagesPanel(msgWidth, msgBorder, contentHeight int, msgFocused, composeFocused bool, msgLayoutKey int64) string {
-	composeView := a.compose.View(msgWidth-2, composeFocused)
-	// Inline pickers stack above the compose box. They're
-	// mutually exclusive in compose.Update; emoji wins if
-	// somehow both are.
-	if pickerView := a.compose.EmojiPickerView(msgWidth - 2); pickerView != "" {
-		composeView = pickerView + "\n" + composeView
-	} else if mentionView := a.compose.MentionPickerView(msgWidth - 2); mentionView != "" {
-		composeView = mentionView + "\n" + composeView
-	} else if channelView := a.compose.ChannelPickerView(msgWidth - 2); channelView != "" {
-		composeView = channelView + "\n" + composeView
+	var composeView string
+	popupRows := 0
+	readOnly := a.composeDisabled && !a.editing.IsActive()
+	if readOnly {
+		composeView = composeBlockedView(a.composeBlockedText(), msgWidth-2)
+	} else {
+		composeView = a.compose.View(msgWidth-2, composeFocused)
+		// Inline pickers stack above the compose box. They're
+		// mutually exclusive in compose.Update; emoji wins if
+		// somehow more than one is open.
+		if pickerView := a.compose.PopupView(msgWidth - 2); pickerView != "" {
+			popupRows = lipgloss.Height(pickerView)
+			composeView = pickerView + "\n" + composeView
+		}
 	}
 	// Background-colored spacer line above the compose box
 	// (replaces MarginTop which produced unstyled/black margin
 	// cells).
 	composeSpacer := lipgloss.NewStyle().Background(styles.Background).Width(msgWidth - 2).Render("")
 	composeView = composeSpacer + "\n" + composeView
+	// The draft preview stacks on top: preview, spacer, picker, box.
+	// It gets what is left above the messages area's 3-row minimum
+	// (inner, less the typing row, this region and those 3 rows), up
+	// to its cap. Measured into composeHeight below, so a click on it
+	// lands in the compose region.
+	previewRows := 0
+	if !readOnly {
+		inner := contentHeight - 2
+		room := inner - 1 - lipgloss.Height(composeView) - 3
+		key := compose.RenderKey{Theme: styles.Version(), Pane: a.messagepane.Version(), Window: int64(a.focusedWin)}
+		if preview := a.draftPreview(&a.compose, a.messagepane, PanelMessages, msgWidth-2, draftPreviewRows(inner, room), key); preview != "" {
+			previewRows = lipgloss.Height(preview)
+			composeView = preview + "\n" + composeView
+		}
+	}
 	composeHeight := lipgloss.Height(composeView)
 	// Always reserve one row above the compose box for the
 	// typing indicator. When nobody is typing we render a blank
@@ -234,6 +338,16 @@ func (a *App) renderChannelMessagesPanel(msgWidth, msgBorder, contentHeight int,
 	if msgContentHeight < 3 {
 		msgContentHeight = 3
 	}
+	// Row layout within the pane: 0 top border, 1..msgContentHeight
+	// messages, +1 typing row, then the compose region (the spacer
+	// line above the box included in composeHeight) through to the
+	// bottom border at contentHeight-1. Recorded AFTER the minimum
+	// clamp above so a short terminal that draws three content rows
+	// keeps them clickable, and in the frame PanelAt reports (its
+	// paneY has the top border already subtracted), so the first
+	// compose row passes the mouse router's >= check.
+	a.layout.SetMsgComposeTop(msgContentHeight + 1)
+	a.layout.SetMsgPopup(msgContentHeight+2+previewRows, popupRows)
 
 	// Cached top region: messages + top edge + side edges. The cache
 	// stores the SELECTION-FREE bordered output (see ViewBare +
@@ -247,22 +361,48 @@ func (a *App) renderChannelMessagesPanel(msgWidth, msgBorder, contentHeight int,
 	topBordered := a.renderMessagesTop(msgWidth, msgBorder, topHeight, msgContentHeight, topPanelVersion, topLayoutKey, msgFocused)
 	topBordered = a.messagepane.ApplySelectionToBordered(topBordered, 1, 1)
 
-	// Fresh bottom region: typing line + compose, with bottom
-	// edge. Same lipgloss/v2 quirk applies.
-	bottomBorderStyle := styles.UnfocusedBorder.Width(msgWidth).
-		BorderTop(false).BorderLeft(true).BorderRight(true).BorderBottom(true)
-	if msgFocused {
-		bottomBorderStyle = styles.FocusedBorder.Width(msgWidth).
-			BorderTop(false).BorderLeft(true).BorderRight(true).BorderBottom(true)
-	}
 	bottomInner := lipgloss.JoinVertical(lipgloss.Left, typingLine, composeView)
-	bottomInner = messages.ReapplyBgAfterResets(bottomInner, messages.BgANSI())
-	bottomBordered := exactSize(
-		bottomBorderStyle.Render(bottomInner),
-		msgWidth+msgBorder, bottomHeight+1, // +1 for bottom border edge
-	)
+	return topBordered + "\n" + paneBottom(bottomInner, msgWidth, msgBorder, bottomHeight+1, msgFocused)
+}
 
-	return topBordered + "\n" + bottomBordered
+// paneBottom is the fresh bottom region of a channel panel msgWidth
+// wide: inner (the typing row and the compose region) between the side
+// edges, over the bottom edge, rows tall with the edge.
+func paneBottom(inner string, msgWidth, msgBorder, rows int, focused bool) string {
+	// Same lipgloss/v2 quirk as the top region.
+	style := styles.UnfocusedBorder
+	if focused {
+		style = styles.FocusedBorder
+	}
+	style = style.Width(msgWidth).BorderTop(false).BorderLeft(true).BorderRight(true).BorderBottom(true)
+
+	inner = messages.ReapplyBgAfterResets(inner, messages.BgANSI())
+	return exactSize(style.Render(inner), msgWidth+msgBorder, rows)
+}
+
+// composeBlockedView takes the compose box's place in a conversation
+// that takes no messages.
+func composeBlockedView(why string, width int) string {
+	return lipgloss.NewStyle().
+		Background(styles.Background).Foreground(styles.TextMuted).Italic(true).
+		Width(width).
+		Render(why + ".")
+}
+
+// windowBottomView is what an unfocused channel window msgWidth wide
+// draws under its messages for ch: a blank typing row, the spacer and
+// ch's draft in a composer nobody types in (or the blocked notice),
+// the rows the focused panel draws there. The focused panel adds
+// popups and the draft preview, which only the user's typing there
+// opens.
+func (a *App) windowBottomView(ch wintree.Channel, msgWidth int) string {
+	blank := lipgloss.NewStyle().Background(styles.Background).Width(msgWidth - 2).Render("")
+
+	box := a.compose.DraftView(a.activeTeamID, ch.ID, "", ch.Name, msgWidth-2)
+	if why := a.sendBlockedReason(ch.ID); why != "" {
+		box = composeBlockedView(why, msgWidth-2)
+	}
+	return blank + "\n" + blank + "\n" + box
 }
 
 // renderMessagesTop is the cached top region of the channel

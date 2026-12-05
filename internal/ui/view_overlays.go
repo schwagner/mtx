@@ -30,6 +30,7 @@ package ui
 import (
 	"charm.land/lipgloss/v2"
 
+	"github.com/schwagner/mtx/internal/ui/overlay"
 	"github.com/schwagner/mtx/internal/ui/presencemenu"
 	"github.com/schwagner/mtx/internal/ui/styles"
 	"github.com/schwagner/mtx/internal/ui/userprofile"
@@ -50,8 +51,11 @@ func (a *App) applyOverlays(screen string) string {
 	if a.reactionPicker.IsVisible() {
 		screen = a.reactionPicker.ViewOverlay(a.width, a.height, screen)
 	}
+	if a.mode == ModeAppView || a.appViewBehind {
+		screen = a.appViewOverlay(screen)
+	}
 	if a.confirmPrompt.IsVisible() {
-		screen = a.confirmPrompt.ViewOverlay(a.width, a.height, screen)
+		screen = a.confirmPromptOverlay(screen)
 	}
 	if a.workspaceFinder.IsVisible() {
 		screen = a.workspaceFinder.ViewOverlay(a.width, a.height, screen)
@@ -69,13 +73,31 @@ func (a *App) applyOverlays(screen string) string {
 		screen = a.reactionsView.ViewOverlay(a.width, a.height, screen)
 	}
 	if a.linkPicker.IsVisible() {
-		screen = a.linkPicker.ViewOverlay(a.width, a.height, screen)
+		a.linkPicker.SetWidth(a.width)
+		if box := a.linkPicker.View(); box != "" {
+			screen = overlay.DimmedOverlay(a.width, a.height, screen, box, 0.5)
+		}
 	}
 	if a.userProfile.IsVisible() {
 		screen = a.userProfile.ViewOverlay(a.width, a.height, screen, a.userProfileLive())
 	}
+	if a.marksOverlay.IsVisible() {
+		screen = a.marksOverlay.ViewOverlay(a.width, a.height, screen)
+	}
+	if a.draftList.IsVisible() {
+		screen = a.draftList.ViewOverlay(a.width, a.height, screen)
+	}
+	if a.suppressList.IsVisible() {
+		screen = a.suppressList.ViewOverlay(a.width, a.height, screen)
+	}
 	if a.mode == ModePresenceCustomSnooze {
 		screen = presencemenu.CustomSnoozeView(a.width, a.height, screen, a.presence.SnoozeBuf())
+	}
+	if a.mode == ModeOpenSlackLink {
+		screen = openSlackLinkView(a.width, a.height, screen, a.slackLinkInput, a.slackLinkError)
+	}
+	if a.mode == ModeStatusDialog {
+		screen = a.statusDialog.ViewOverlay(a.width, a.height, screen)
 	}
 	if a.bootstrap.IsLoading() {
 		screen = a.bootstrap.Render(a.width, a.height, a.spinnerGlyph())
@@ -100,7 +122,14 @@ func (a *App) overlayActive() bool {
 		a.reactionsView.IsVisible() ||
 		a.linkPicker.IsVisible() ||
 		a.userProfile.IsVisible() ||
+		a.marksOverlay.IsVisible() ||
+		a.draftList.IsVisible() ||
+		a.suppressList.IsVisible() ||
 		a.mode == ModePresenceCustomSnooze ||
+		a.mode == ModeOpenSlackLink ||
+		a.mode == ModeStatusDialog ||
+		a.mode == ModeAppView ||
+		a.appViewBehind ||
 		a.bootstrap.IsLoading()
 }
 
@@ -115,12 +144,21 @@ func (a *App) userProfileLive() userprofile.Live {
 	if a.avatarFn != nil {
 		avatar = a.avatarFn(userID)
 	}
+	var sxKey string
+	var sxBytes []byte
+	// Read only after Avatar has started any load it needed, so this is
+	// a lookup: both come from the same preload.
+	if avatar != "" && a.sixelAvatarFn != nil {
+		sxKey, sxBytes, _ = a.sixelAvatarFn(userID)
+	}
 	presence, _ := a.sidebar.PresenceByUser(userID)
 	return userprofile.Live{
-		Avatar:   avatar,
-		Presence: presence,
-		Status:   a.presence.peers[userID],
-		Now:      a.now(),
+		Avatar:         avatar,
+		AvatarSixelKey: sxKey,
+		AvatarSixel:    sxBytes,
+		Presence:       presence,
+		Status:         a.presence.peers[userID],
+		Now:            a.now(),
 	}
 }
 

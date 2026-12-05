@@ -93,6 +93,11 @@ type SixelPaint struct {
 	Row, Col   int
 	Rows, Cols int
 	Bytes      []byte
+	// MarginSGR, when non-empty, is the background for the cells a
+	// sixel cursor advance paints right of and below the image. The
+	// painter repaints them after the image. Only avatars set it: their
+	// margins are blank gutter cells.
+	MarginSGR string
 }
 
 // NewPreview returns an open preview displaying the given image.
@@ -191,6 +196,16 @@ func (p *Preview) SwapImage(in PreviewInput) {
 	p.memoValid = false
 }
 
+// InvalidateMemo drops the encoded-image memo, so the next View
+// re-encodes at the current cell metrics. Call it when the terminal's
+// cell size in pixels changed: the memo is keyed by file, protocol and
+// cell target, none of which notice that the pixels per cell moved, so
+// a preview open across the change would keep painting bytes sized for
+// the old cells.
+func (p *Preview) InvalidateMemo() {
+	p.memoValid = false
+}
+
 // renderImage returns the encoded render for target, reusing the memo
 // when the image, target and protocol are all unchanged. See the memo
 // fields on Preview for why this matters.
@@ -198,7 +213,19 @@ func (p *Preview) renderImage(proto Protocol, target image.Point) Render {
 	if p.memoValid && p.memoFID == p.fid && p.memoProto == proto && p.memoTgt == target {
 		return p.memo
 	}
-	r := RenderImage(proto, p.img, target)
+	var r Render
+	if proto == ProtoKitty && p.fid != "" {
+		// Bind the kitty source to the file, not to RenderImage's
+		// one-off key: that key is the image's bounds and target, so
+		// same-size siblings shared one kitty image and cycling kept
+		// showing the first (#199). PV- keeps the full-size preview
+		// apart from the inline thumbnail's F-<fileID> source.
+		key := "PV-" + p.fid
+		kittyRendererInstance.SetSource(key, p.img)
+		r = kittyRendererInstance.RenderKey(key, target)
+	} else {
+		r = RenderImage(proto, p.img, target)
+	}
 	p.memo, p.memoValid = r, true
 	p.memoFID, p.memoProto, p.memoTgt = p.fid, proto, target
 	return r

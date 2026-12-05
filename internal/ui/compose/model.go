@@ -4,18 +4,23 @@ package compose
 import (
 	"fmt"
 	"image/color"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/schwagner/mtx/internal/bubbles/channelpicker"
+	"github.com/schwagner/mtx/internal/bubbles/commandpicker"
 	"github.com/schwagner/mtx/internal/core"
 	"github.com/schwagner/mtx/internal/emoji"
-	"github.com/schwagner/mtx/internal/ui/channelpicker"
 	"github.com/schwagner/mtx/internal/ui/emojipicker"
 	"github.com/schwagner/mtx/internal/ui/mentionpicker"
+	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/styles"
 	"github.com/schwagner/mtx/internal/ui/vimedit"
 	"github.com/schwagner/mtx/internal/usergroups"
@@ -47,7 +52,13 @@ func (d draft) isEmpty() bool {
 type Model struct {
 	input       textarea.Model
 	channelName string
-	width       int // display width, set by SetWidth
+
+	// draftInput draws drafts DraftView shows, a textarea of its own so
+	// drawing one never moves the input's cursor or scroll. draftViews
+	// caches those renders per conversation.
+	draftInput textarea.Model
+	draftViews map[draftKey]draftViewEntry
+	width      int // display width, set by SetWidth
 
 	// Mention picker state
 	mentionPicker   mentionpicker.Model
@@ -56,6 +67,14 @@ type Model struct {
 	users           []mentionpicker.User
 	reverseNames    map[string]string // displayName -> userID
 	userGroups      map[string]string // usergroup ID -> handle for active workspace
+
+	// sendEntries caches sendMentions' sorted list; nil means rebuild.
+	// mentionGen counts changes to the data it is built from
+	// (reverseNames, userGroups, reverseChannels), so a cache of
+	// translated text can tell when to translate again. Every write of
+	// that data goes through mentionDataChanged.
+	sendEntries []sendMention
+	mentionGen  uint64
 
 	// activeChannelID is the channel currently shown in the messages
 	// pane. Drives the InChannel computation when rebuilding the
@@ -98,6 +117,13 @@ type Model struct {
 	emojiActive   bool
 	emojiStartCol int
 
+	// Slash-command picker. It opens only when "/" is typed at the
+	// start of an empty composer. commandStartCol is the byte offset
+	// of the first character after that "/", mirroring channelStartCol.
+	commandPicker   commandpicker.Model
+	commandActive   bool
+	commandStartCol int
+
 	// placeholderOverride, when non-empty, replaces the default
 	// "Message #channel..." placeholder. Used by edit mode to display
 	// "Editing message — Enter to save, Esc to cancel".
@@ -119,6 +145,15 @@ type Model struct {
 	// Non-sticky: cleared on send / Reset() and when a different thread
 	// opens, so a high-visibility broadcast never silently repeats.
 	broadcast bool
+
+	// preview is the draft preview's on/off state (ctrl+r), per box and
+	// off by default. clearVisibleDraft turns it off, so a send, a
+	// cleared box and a move to another conversation all close it;
+	// the app also closes it when you leave insert mode.
+	// previewText and previewBody cache its two steps (preview.go).
+	preview     bool
+	previewText previewTextCache
+	previewBody previewBodyCache
 
 	// editingExternally is true while Ctrl+E's editor is open. Update()
 	// refuses all key input while set.
@@ -143,7 +178,11 @@ func (m *Model) dirty() { m.version++ }
 
 // defaultPlaceholder returns the default channel-aware placeholder text.
 func (m *Model) defaultPlaceholder() string {
-	return "Message #" + m.channelName + "... (i to insert)"
+	return placeholderFor(m.channelName)
+}
+
+func placeholderFor(channelName string) string {
+	return "Message #" + channelName + "... (i to insert)"
 }
 
 // effectivePlaceholder returns the override if set, else the default.
@@ -155,8 +194,27 @@ func (m *Model) effectivePlaceholder() string {
 }
 
 func New(channelName string) Model {
+	m := Model{
+		input:       newInput(placeholderFor(channelName)),
+		draftInput:  newInput(""),
+		channelName: channelName,
+		drafts:      make(map[draftKey]draft),
+		channelPicker: channelpicker.New(
+			channelpicker.WithStyles(channelPickerStyles())),
+		commandPicker: commandpicker.New(nil,
+			commandpicker.WithStyles(commandPickerStyles())),
+	}
+
+	// The draft textarea's height is set from the draft it draws, capped
+	// like autoGrow caps the input's.
+	m.draftInput.DynamicHeight = false
+	setTextareaColors(&m.draftInput, styles.SurfaceDark, styles.TextMuted)
+	return m
+}
+
+func newInput(placeholder string) textarea.Model {
 	ta := textarea.New()
-	ta.Placeholder = "Message #" + channelName + "... (i to insert)"
+	ta.Placeholder = placeholder
 	ta.CharLimit = 40000
 	// MaxHeight is the textarea's logical-line cap, which also gates
 	// InsertNewline via atContentLimit(). We want users to be able to
@@ -180,49 +238,45 @@ func New(channelName string) Model {
 	ta.ShowLineNumbers = false
 	ta.Prompt = ""
 	ta.SetWidth(40)
-
-	// Override textarea styles to use our dark background consistently
-	bg := lipgloss.NewStyle().Background(styles.SurfaceDark).Foreground(styles.TextPrimary)
-	s := ta.Styles()
-	s.Focused.Base = bg
-	s.Focused.Text = bg
-	s.Focused.CursorLine = bg
-	s.Focused.EndOfBuffer = bg
-	s.Focused.Prompt = bg
-	s.Blurred.Base = bg
-	s.Blurred.Text = bg
-	s.Blurred.CursorLine = bg
-	s.Blurred.EndOfBuffer = bg
-	s.Blurred.Prompt = bg
-	s.Focused.Placeholder = bg.Foreground(styles.TextMuted)
-	s.Blurred.Placeholder = bg.Foreground(styles.TextMuted)
-	ta.SetStyles(s)
-
-	return Model{
-		input:       ta,
-		channelName: channelName,
-		drafts:      make(map[draftKey]draft),
-	}
+	setTextareaColors(&ta, styles.SurfaceDark, styles.TextPrimary)
+	return ta
 }
 
 // RefreshStyles re-applies textarea styles from current theme colors.
 // Call after theme changes.
 func (m *Model) RefreshStyles() {
-	bg := lipgloss.NewStyle().Background(styles.SurfaceDark).Foreground(styles.TextPrimary)
-	s := m.input.Styles()
-	s.Focused.Base = bg
-	s.Focused.Text = bg
-	s.Focused.CursorLine = bg
-	s.Focused.EndOfBuffer = bg
-	s.Focused.Prompt = bg
-	s.Blurred.Base = bg
-	s.Blurred.Text = bg
-	s.Blurred.CursorLine = bg
-	s.Blurred.EndOfBuffer = bg
-	s.Blurred.Prompt = bg
-	s.Focused.Placeholder = bg.Foreground(styles.TextMuted)
-	s.Blurred.Placeholder = bg.Foreground(styles.TextMuted)
-	m.input.SetStyles(s)
+	m.setInputBackground(styles.SurfaceDark)
+	setTextareaColors(&m.draftInput, styles.SurfaceDark, styles.TextMuted)
+	m.draftViews = nil
+	m.channelPicker.SetStyles(channelPickerStyles())
+	m.commandPicker.SetStyles(commandPickerStyles())
+	m.dirty()
+}
+
+// setInputBackground paints the textarea, including its text and
+// placeholder, on bg. View uses it so insert mode can fill the text
+// area without storing that color on the model.
+func (m *Model) setInputBackground(bg color.Color) {
+	setTextareaColors(&m.input, bg, styles.TextPrimary)
+}
+
+func setTextareaColors(ta *textarea.Model, bg, fg color.Color) {
+	base := lipgloss.NewStyle().Background(bg).Foreground(fg)
+	s := ta.Styles()
+	s.Focused.Base = base
+	s.Focused.Text = base
+	s.Focused.CursorLine = base
+	s.Focused.EndOfBuffer = base
+	s.Focused.Prompt = base
+	s.Blurred.Base = base
+	s.Blurred.Text = base
+	s.Blurred.CursorLine = base
+	s.Blurred.EndOfBuffer = base
+	s.Blurred.Prompt = base
+	s.Focused.Placeholder = base.Foreground(styles.TextMuted)
+	s.Blurred.Placeholder = base.Foreground(styles.TextMuted)
+	s.Cursor.Color = fg
+	ta.SetStyles(s)
 }
 
 func (m *Model) SetChannel(name string) {
@@ -266,6 +320,12 @@ func (m *Model) Value() string {
 func (m *Model) SetValue(s string) {
 	m.input.SetValue(s)
 	m.vim.Reset(s)
+	// A replacement (Ctrl+V, the external editor) bypasses the key
+	// path, so an open slash picker would otherwise keep the query
+	// from before the paste and complete over the new text.
+	if m.commandActive {
+		m.syncCommandQuery()
+	}
 	m.dirty()
 }
 
@@ -408,13 +468,16 @@ func (m *Model) Reset() {
 // for one keystroke until the next keystroke pushes the count past
 // the boundary.
 func (m Model) visualLineCount() int {
-	val := m.input.Value()
+	if m.input.Value() != "" && m.input.Width() <= 0 {
+		return m.input.LineCount()
+	}
+	return visualLines(m.input.Value(), m.input.Width())
+}
+
+// visualLines is visualLineCount for any text wrapped at w (> 0).
+func visualLines(val string, w int) int {
 	if val == "" {
 		return 1
-	}
-	w := m.input.Width()
-	if w <= 0 {
-		return m.input.LineCount()
 	}
 	lines := strings.Split(val, "\n")
 	total := 0
@@ -454,15 +517,84 @@ func (m Model) visualLineCount() int {
 // padding. Without the 2-col margin, the right edge of the textarea
 // shows the outer panel's background through.
 func (m *Model) SetWidth(width int) {
-	innerWidth := width - 5 // textarea wrap, intentionally 2 cols narrower than the visible content area
-	if innerWidth < 10 {
-		innerWidth = 10
-	}
 	if m.width != width {
 		m.width = width
-		m.input.SetWidth(innerWidth)
+		m.input.SetWidth(textareaWidth(width))
 		m.dirty()
 	}
+}
+
+// textareaWidth is the wrap width of the textarea in a composer of
+// the given width (see SetWidth).
+func textareaWidth(width int) int {
+	return max(width-5, 10)
+}
+
+// draftViewEntry is a DraftView render and what it was drawn from.
+type draftViewEntry struct {
+	text        string
+	chips       string
+	placeholder string
+	width       int
+	view        string
+}
+
+// DraftView draws the draft of the conversation (teamID, channelID,
+// threadTS), the visible one or a stored one, as a composer nobody is
+// typing in: laid out like View(width, false), in muted colours.
+// channelName names the conversation in the placeholder an empty draft
+// shows. A split window that is not focused draws it, so its layout
+// does not move when it takes focus.
+func (m *Model) DraftView(teamID, channelID, threadTS, channelName string, width int) string {
+	key := draftKey{teamID: teamID, channelID: channelID, threadTS: threadTS}
+	if channelID == "" {
+		key = draftKey{}
+	}
+
+	d := m.drafts[key]
+	if key == m.activeKey {
+		d = draft{text: m.input.Value(), attachments: m.pending}
+	}
+
+	entry := draftViewEntry{
+		text:        d.text,
+		chips:       chipKey(d.attachments),
+		placeholder: placeholderFor(channelName),
+		width:       width,
+	}
+	if cached := m.draftViews[key]; cached.view != "" && cached.withoutView() == entry {
+		return cached.view
+	}
+
+	innerWidth := composeInnerWidth(width)
+	body := lipgloss.NewStyle().
+		Foreground(styles.TextMuted).
+		Background(styles.SurfaceDark).
+		Width(innerWidth).
+		Render(entry.placeholder)
+	if d.text != "" {
+		wrap := textareaWidth(width)
+		m.draftInput.SetWidth(wrap)
+		m.draftInput.SetValue(d.text)
+		m.draftInput.SetHeight(min(visualLines(d.text, wrap), composeMaxVisibleRows))
+		body = lipgloss.NewStyle().
+			Background(styles.SurfaceDark).
+			Foreground(styles.TextMuted).
+			Width(innerWidth).
+			Render(m.draftInput.View())
+	}
+
+	entry.view = composeFrame(styles.ComposeBox, width, body, renderChips(d.attachments, true, width))
+	if m.draftViews == nil {
+		m.draftViews = make(map[draftKey]draftViewEntry)
+	}
+	m.draftViews[key] = entry
+	return entry.view
+}
+
+func (e draftViewEntry) withoutView() draftViewEntry {
+	e.view = ""
+	return e
 }
 
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
@@ -476,7 +608,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	// pending attachment instead of forwarding to the textarea.
 	// Skipped while uploading or while a picker is active (those
 	// have their own Backspace semantics).
-	if isKey && !m.uploading && !m.emojiActive && !m.mentionActive && !m.channelActive &&
+	if isKey && !m.uploading && !m.PickerActive() &&
 		len(m.pending) > 0 &&
 		keyMsg.Key().Code == tea.KeyBackspace &&
 		m.input.Value() == "" &&
@@ -506,6 +638,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	// matters for the empty-trigger edge case.
 	if m.channelActive && isKey {
 		m2, cmd := m.handleChannelKey(keyMsg)
+		m2.dirty()
+		return m2, cmd
+	}
+	// Slash commands are last: "/" at column 0 never coincides with
+	// @, #, or :, and a command token owns the keys until it closes.
+	if m.commandActive && isKey {
+		m2, cmd := m.handleCommandKey(keyMsg)
 		m2.dirty()
 		return m2, cmd
 	}
@@ -556,6 +695,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	// popup opens. We re-check on every keystroke (cheap) so the popup
 	// appears the moment the threshold is hit.
 	m.maybeOpenEmojiPicker()
+	if isKey {
+		m.maybeOpenCommandPicker(keyMsg.Key().Text)
+	} else if m.commandActive {
+		// A paste or other non-key replacement landed in the textarea
+		// while the slash picker was open. Re-read the token.
+		m.syncCommandQuery()
+	}
 
 	m.autoGrow()
 	// Conservative: bump version on every Update. The textarea's internal
@@ -588,6 +734,44 @@ func (m Model) cursorPosition() int {
 		pos += len(string(runes[:col]))
 	}
 	return pos
+}
+
+// setInputCursor places the textarea cursor at byteOffset in the current
+// value. Completions rebuild the buffer with SetValue, which leaves the
+// cursor at the end of the text; this puts it back at the end of the
+// inserted completion, on the correct line of a multi-line draft.
+func (m *Model) setInputCursor(byteOffset int) {
+	val := m.input.Value()
+	if byteOffset < 0 {
+		byteOffset = 0
+	}
+	if byteOffset > len(val) {
+		byteOffset = len(val)
+	}
+	prefix := val[:byteOffset]
+	line := strings.Count(prefix, "\n")
+	lineStart := 0
+	if i := strings.LastIndexByte(prefix, '\n'); i >= 0 {
+		lineStart = i + 1
+	}
+	col := utf8.RuneCountInString(prefix[lineStart:])
+	if n := m.input.LineCount(); n > 0 && line >= n {
+		line = n - 1
+	}
+
+	m.input.MoveToBegin()
+	// CursorDown steps through visual rows, so a soft-wrapped line takes
+	// several calls before the logical line advances. Stop if a step
+	// cannot move (the cursor is already as far down as the buffer goes).
+	for m.input.Line() < line {
+		prevLine, prevCol := m.input.Line(), m.input.Column()
+		m.input.CursorDown()
+		if m.input.Line() == prevLine && m.input.Column() == prevCol {
+			break
+		}
+	}
+	m.input.SetCursorColumn(col)
+	m.dirty()
 }
 
 // composeMaxVisibleRows caps the on-screen height of the compose box.
@@ -710,8 +894,10 @@ func (m *Model) insertMention(result *mentionpicker.MentionResult) {
 	if pos < len(val) {
 		after = val[pos:]
 	}
-	newText := before + "@" + result.DisplayName + " " + after
-	m.input.SetValue(newText)
+	inserted := "@" + result.DisplayName + " "
+	m.input.SetValue(before + inserted + after)
+	// SetValue parks the cursor at the end of the whole draft.
+	m.setInputCursor(len(before) + len(inserted))
 }
 
 // handleChannelKey processes key events when the channel picker is active.
@@ -806,8 +992,10 @@ func (m *Model) insertChannel(result *channelpicker.ChannelResult) {
 	if pos < len(val) {
 		after = val[pos:]
 	}
-	newText := before + "#" + result.Name + " " + after
-	m.input.SetValue(newText)
+	inserted := "#" + result.Name + " "
+	m.input.SetValue(before + inserted + after)
+	// SetValue parks the cursor at the end of the whole draft.
+	m.setInputCursor(len(before) + len(inserted))
 }
 
 // SetChannels provides the list of workspace channels for # autocomplete.
@@ -822,6 +1010,7 @@ func (m *Model) SetChannels(channels []channelpicker.Channel) {
 			m.reverseChannels[c.Name] = c.ID
 		}
 	}
+	m.mentionDataChanged()
 }
 
 // IsChannelActive returns whether the channel picker is currently showing.
@@ -838,7 +1027,203 @@ func (m Model) ChannelPickerView(width int) string {
 	if !m.channelActive {
 		return ""
 	}
-	return m.channelPicker.View(width)
+	// m is a copy; the width is the popup width the caller allots this frame.
+	m.channelPicker.SetWidth(width)
+	return m.channelPicker.View()
+}
+
+// channelPickerStyles maps the current theme onto the channel picker.
+func channelPickerStyles() channelpicker.Styles {
+	return channelpicker.Styles{
+		Chrome: messages.ChromeStyles(),
+		Name:   lipgloss.NewStyle().Foreground(styles.TextPrimary),
+	}
+}
+
+// SetCommandSource is the list the slash picker pulls when "/" is typed.
+// Both composers share the App's source. Nil leaves the picker closed.
+func (m *Model) SetCommandSource(src commandpicker.SourceFunc) {
+	m.commandPicker.SetSource(src)
+}
+
+// IsCommandActive reports whether the slash-command picker is showing.
+func (m Model) IsCommandActive() bool { return m.commandActive }
+
+// CloseCommand dismisses the slash picker without completing.
+func (m *Model) CloseCommand() {
+	m.commandActive = false
+	m.commandPicker.Close()
+}
+
+// CommandPickerView returns the rendered slash picker, or "" when it
+// is not active.
+func (m Model) CommandPickerView(width int) string {
+	if !m.commandActive {
+		return ""
+	}
+	m.commandPicker.SetWidth(width)
+	return m.commandPicker.View()
+}
+
+// PickerActive reports whether any composer popup is open: emoji,
+// mention, channel, or slash command.
+func (m Model) PickerActive() bool {
+	return m.emojiActive || m.mentionActive || m.channelActive || m.commandActive
+}
+
+// DismissPicker closes the open popup and reports whether there was one.
+// Emoji wins when more than one is somehow active, matching PopupView.
+func (m *Model) DismissPicker() bool {
+	switch {
+	case m.emojiActive:
+		m.CloseEmoji()
+	case m.mentionActive:
+		m.CloseMention()
+	case m.channelActive:
+		m.CloseChannel()
+	case m.commandActive:
+		m.CloseCommand()
+	default:
+		return false
+	}
+	m.dirty()
+	return true
+}
+
+// PopupView returns the open popup, or "" when none is. Emoji, mention,
+// channel, then slash command — the same order the key handler gives them.
+func (m Model) PopupView(width int) string {
+	if v := m.EmojiPickerView(width); v != "" {
+		return v
+	}
+	if v := m.MentionPickerView(width); v != "" {
+		return v
+	}
+	if v := m.ChannelPickerView(width); v != "" {
+		return v
+	}
+	return m.CommandPickerView(width)
+}
+
+// commandPickerStyles maps the current theme onto the slash picker.
+func commandPickerStyles() commandpicker.Styles {
+	return commandpicker.Styles{
+		Chrome: messages.ChromeStyles(),
+		Name:   lipgloss.NewStyle().Foreground(styles.TextPrimary),
+		Detail: lipgloss.NewStyle().Foreground(styles.TextMuted),
+	}
+}
+
+// handleCommandKey processes keys while the slash picker is open.
+// Tab or Enter completes; Esc closes; a space (or any whitespace) is
+// typed and closes, so the command is not run.
+func (m Model) handleCommandKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	if res := m.commandPicker.HandleKey(msg); res.Handled {
+		if res.Completed {
+			m.insertCommand(res.Name)
+		}
+		if !m.commandPicker.IsVisible() {
+			m.commandActive = false
+		}
+		m.autoGrow()
+		return m, nil
+	}
+	k := msg.Key()
+	switch {
+	case k.Code == tea.KeyBackspace:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.syncCommandQuery()
+		m.autoGrow()
+		return m, cmd
+	case len(k.Text) > 0:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.syncCommandQuery()
+		m.autoGrow()
+		return m, cmd
+	default:
+		m.commandActive = false
+		m.commandPicker.Close()
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.autoGrow()
+		return m, cmd
+	}
+}
+
+// maybeOpenCommandPicker opens the slash picker when typed is the whole
+// composer and it is a command token: "/" at column 0 of what was an
+// empty box, with no whitespace yet. A paste of "/giphy" counts. Anything
+// already in the box, or a source with nothing to show, stays closed.
+func (m *Model) maybeOpenCommandPicker(typed string) {
+	if m.commandActive || typed == "" || m.PickerActive() {
+		return
+	}
+	val := m.input.Value()
+	if val != typed || val == "" || val[0] != '/' {
+		return
+	}
+	if m.cursorPosition() != len(val) {
+		return
+	}
+	if strings.IndexFunc(val, unicode.IsSpace) >= 0 {
+		return
+	}
+	if !m.commandPicker.Open() {
+		return
+	}
+	m.commandActive = true
+	m.commandStartCol = 1
+	if len(val) > 1 {
+		m.commandPicker.SetQuery(val[1:])
+	}
+}
+
+func (m *Model) syncCommandQuery() {
+	val := m.input.Value()
+	pos := m.cursorPosition()
+	if pos > len(val) {
+		pos = len(val)
+	}
+	// The token is only the leading "/name" the cursor is still inside.
+	// Whitespace before the cursor means the name is finished (a paste
+	// of the arguments, or a typed space), so the picker must close
+	// rather than complete over that text.
+	if pos < 1 || val == "" || val[0] != '/' || strings.IndexFunc(val[:pos], unicode.IsSpace) >= 0 {
+		m.commandActive = false
+		m.commandPicker.Close()
+		return
+	}
+	m.commandStartCol = 1
+	m.commandPicker.SetQuery(val[1:pos])
+}
+
+// insertCommand replaces the in-progress "/query" with "/name ".
+func (m *Model) insertCommand(name string) {
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	val := m.input.Value()
+	pos := m.cursorPosition()
+	if pos > len(val) {
+		pos = len(val)
+	}
+	start := m.commandStartCol - 1
+	if start < 0 {
+		start = 0
+	}
+	if start > len(val) {
+		start = len(val)
+	}
+	if pos < start {
+		pos = start
+	}
+	before := val[:start]
+	after := val[pos:]
+	inserted := name + " "
+	m.input.SetValue(before + inserted + after)
+	m.setInputCursor(len(before) + len(inserted))
 }
 
 // SetUsers provides the list of workspace users for mention autocomplete.
@@ -854,6 +1239,7 @@ func (m *Model) SetUsers(users []mentionpicker.User) {
 			m.reverseNames[u.DisplayName] = u.ID
 		}
 	}
+	m.mentionDataChanged()
 	m.rebuildMentionUsers()
 }
 
@@ -861,6 +1247,7 @@ func (m *Model) SetUsers(users []mentionpicker.User) {
 // @handle autocomplete and send-time <!subteam^SID|@handle> translation.
 func (m *Model) SetUserGroups(groups map[string]string) {
 	m.userGroups = usergroups.Copy(groups)
+	m.mentionDataChanged()
 	m.rebuildMentionUsers()
 }
 
@@ -970,6 +1357,7 @@ func (m *Model) clearVisibleDraft() {
 	m.pending = nil
 	m.uploading = false
 	m.broadcast = false
+	m.preview = false
 	m.dirty()
 }
 
@@ -985,6 +1373,109 @@ func (m *Model) restoreDraft(d draft) {
 	m.dirty()
 }
 
+// OfferDraft makes text the draft of the conversation (teamID,
+// channelID, threadTS) — the visible composer when that is the
+// conversation it is bound to, otherwise the stored inactive draft — but
+// only when that conversation has no draft (no text, no attachments), so
+// it never overwrites something newer. Reports whether it wrote. Puts a
+// slash command that did not run back, and pre-fills /msg's text.
+func (m *Model) OfferDraft(teamID, channelID, threadTS, text string) bool {
+	if channelID == "" || text == "" {
+		return false
+	}
+	key := draftKey{teamID: teamID, channelID: channelID, threadTS: threadTS}
+	if key == m.activeKey {
+		if m.input.Value() != "" || len(m.pending) > 0 {
+			return false
+		}
+		m.restoreDraft(draft{text: text})
+		return true
+	}
+	if d, ok := m.drafts[key]; ok && !d.isEmpty() {
+		return false
+	}
+	m.drafts[key] = draft{text: text}
+	return true
+}
+
+// Slot is one conversation's composer text, as draft sync reads it.
+type Slot struct {
+	TeamID, ChannelID, ThreadTS string
+	Text                        string
+	// Visible is the slot on screen (the composer is bound to it).
+	Visible bool
+}
+
+// Slots lists every conversation this composer holds: the bound one,
+// even empty, then each stored one. A detached composer has no bound slot.
+func (m *Model) Slots() []Slot {
+	out := make([]Slot, 0, len(m.drafts)+1)
+	if k := m.activeKey; k.channelID != "" {
+		out = append(out, Slot{k.teamID, k.channelID, k.threadTS, m.input.Value(), true})
+	}
+	for k, d := range m.drafts {
+		out = append(out, Slot{k.teamID, k.channelID, k.threadTS, d.text, false})
+	}
+	return out
+}
+
+// SlotText returns the text held for a conversation and whether it is
+// the visible one. A conversation with nothing stored reads "".
+func (m *Model) SlotText(teamID, channelID, threadTS string) (string, bool) {
+	key := draftKey{teamID: teamID, channelID: channelID, threadTS: threadTS}
+	if channelID != "" && key == m.activeKey {
+		return m.input.Value(), true
+	}
+	return m.drafts[key].text, false
+}
+
+// ApplyRemoteDraft writes text, the conversation's draft from Slack, into
+// its slot. A stored slot is overwritten (text "" clears its text and
+// keeps its attachments); the visible composer is written only when it
+// is empty, so text on screen is never replaced. The caller decides
+// whether the slot may change at all (draft sync compares it with what
+// Slack last had). Reports whether it wrote.
+func (m *Model) ApplyRemoteDraft(teamID, channelID, threadTS, text string) bool {
+	if channelID == "" {
+		return false
+	}
+	key := draftKey{teamID: teamID, channelID: channelID, threadTS: threadTS}
+	if key == m.activeKey {
+		if text == "" || m.input.Value() != "" {
+			return false
+		}
+		m.input.SetValue(text)
+		m.autoGrow()
+		m.dirty()
+		return true
+	}
+	d := m.drafts[key]
+	d.text = text
+	if d.isEmpty() {
+		delete(m.drafts, key)
+	} else {
+		m.drafts[key] = d
+	}
+	return true
+}
+
+// ClearSlot empties a conversation's text, visible or not, keeping its
+// attachments. For a draft the user deleted from the Drafts list.
+func (m *Model) ClearSlot(teamID, channelID, threadTS string) {
+	if channelID == "" {
+		return
+	}
+	key := draftKey{teamID: teamID, channelID: channelID, threadTS: threadTS}
+	if key == m.activeKey {
+		m.closePickers()
+		m.input.Reset()
+		m.input.SetHeight(1)
+		m.dirty()
+		return
+	}
+	m.ApplyRemoteDraft(teamID, channelID, threadTS, "")
+}
+
 // closePickers ends every completion session (mention, channel, emoji)
 // so no stale start-offset survives a text replacement. A leftover
 // offset indexing a shorter value is the slice-bounds panic source.
@@ -995,6 +1486,8 @@ func (m *Model) closePickers() {
 	m.channelPicker.Close()
 	m.emojiActive = false
 	m.emojiPicker.Close()
+	m.commandActive = false
+	m.commandPicker.Close()
 }
 
 // SetChannelMembership records the member set for a channel and, if
@@ -1026,6 +1519,12 @@ func (m *Model) MentionUsers() []mentionpicker.User {
 	return m.mentionPicker.Users()
 }
 
+// ChannelPicks returns the channel list most recently handed to SetChannels,
+// which is what "#" autocomplete offers. Intended for tests.
+func (m *Model) ChannelPicks() []channelpicker.Channel {
+	return m.channels
+}
+
 // rebuildMentionUsers recomputes the derived []mentionpicker.User
 // for the active channel and pushes it to the embedded picker.
 //
@@ -1048,6 +1547,9 @@ func (m *Model) rebuildMentionUsers() {
 			_, inCh = members[u.ID]
 		}
 		if u.IsExternal && !inCh {
+			continue
+		}
+		if u.Deactivated {
 			continue
 		}
 		u.InChannel = inCh
@@ -1082,22 +1584,32 @@ func (m *Model) CloseMention() {
 	m.mentionPicker.Close()
 }
 
-// TranslateMentionsForSend replaces @DisplayName with <@UserID> and
-// #channel-name with <#CHANNELID> in the text. Both kinds of mention
-// share one translation pass because they share the same word-boundary
-// and longest-first sorting concerns -- e.g., a longer channel name
-// must be tried before a shorter one with the same prefix, and a user
-// named "here" (if such a thing existed) must not match inside @heretic.
-func (m Model) TranslateMentionsForSend(text string) string {
-	// trigger is the leading character ('@' for users/specials, '#' for
-	// channels); name is what follows; replacement is the wire form.
-	// rank breaks ties when two kinds of mention share a name (a user
-	// and a usergroup can both be "@design") -- lower wins.
-	type entry struct {
-		trigger     byte
-		name        string
-		replacement string
-		rank        int
+// sendMention is one name TranslateMentionsForSend rewrites: trigger
+// is the leading character ('@' for users/specials, '#' for channels);
+// name is what follows; replacement is the wire form. rank breaks ties
+// when two kinds of mention share a name (a user and a usergroup can
+// both be "@design") -- lower wins.
+type sendMention struct {
+	trigger     byte
+	name        string
+	replacement string
+	rank        int
+}
+
+// mentionDataChanged drops the cached mention list after a write of
+// the data sendMentions builds it from.
+func (m *Model) mentionDataChanged() {
+	m.sendEntries = nil
+	m.mentionGen++
+}
+
+// sendMentions returns every mention the box translates, in the order
+// TranslateMentionsForSend tries them. The list is built once per
+// change of mention data (sorting a large workspace's users costs
+// milliseconds) and shared: callers must not modify it.
+func (m *Model) sendMentions() []sendMention {
+	if m.sendEntries != nil {
+		return m.sendEntries
 	}
 	const (
 		rankSpecial = iota
@@ -1106,26 +1618,43 @@ func (m Model) TranslateMentionsForSend(text string) string {
 		rankChannel
 	)
 
-	var entries []entry
+	var entries []sendMention
 
 	// Special @ mentions
 	entries = append(entries,
-		entry{'@', "here", "<!here>", rankSpecial},
-		entry{'@', "channel", "<!channel>", rankSpecial},
-		entry{'@', "everyone", "<!everyone>", rankSpecial},
+		sendMention{'@', "here", "<!here>", rankSpecial},
+		sendMention{'@', "channel", "<!channel>", rankSpecial},
+		sendMention{'@', "everyone", "<!everyone>", rankSpecial},
 	)
 
 	// User mentions
 	for name, userID := range m.reverseNames {
-		entries = append(entries, entry{'@', name, "<@" + userID + ">", rankUser})
+		entries = append(entries, sendMention{'@', name, "<@" + userID + ">", rankUser})
 	}
 
 	// Usergroup mentions. Like channels below, we emit the labeled
 	// wire form <!subteam^SID|@handle> so the optimistically-added
 	// echo renders the handle even if the server echo arrives before
 	// usergroups.list refreshes this workspace's map.
-	for id, handle := range m.userGroups {
-		entries = append(entries, entry{'@', handle, "<!subteam^" + id + "|@" + handle + ">", rankUserGroup})
+	// On Enterprise Grid two member workspaces can each have a group
+	// with the same handle (#214). Keep one per handle, lowest ID: the
+	// labeled replacement contains "@handle", so a second entry would
+	// match inside it and nest one token in another. Which group wins
+	// is arbitrary; preferring the current workspace's would need the
+	// owning team per group.
+	ids := make([]string, 0, len(m.userGroups))
+	for id := range m.userGroups {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	seenHandle := map[string]bool{}
+	for _, id := range ids {
+		handle := m.userGroups[id]
+		if seenHandle[handle] {
+			continue
+		}
+		seenHandle[handle] = true
+		entries = append(entries, sendMention{'@', handle, "<!subteam^" + id + "|@" + handle + ">", rankUserGroup})
 	}
 
 	// Channel mentions. We emit <#CHANNELID|name> rather than the
@@ -1136,23 +1665,23 @@ func (m Model) TranslateMentionsForSend(text string) string {
 	// Slack accepts both forms on the wire and normalizes echoes
 	// to the |name form anyway.
 	for name, channelID := range m.reverseChannels {
-		entries = append(entries, entry{'#', name, "<#" + channelID + "|" + name + ">", rankChannel})
+		entries = append(entries, sendMention{'#', name, "<#" + channelID + "|" + name + ">", rankChannel})
 	}
 
 	// Sort by name length descending. This lives across both trigger
 	// kinds because the substring-corruption concern is per-trigger:
-	// the loop below builds the search needle as trigger+name, so a
-	// longer @name still won't collide with a shorter #name even when
-	// they share the same suffix.
+	// the loop in TranslateMentionsForSend builds the search needle as
+	// trigger+name, so a longer @name still won't collide with a
+	// shorter #name even when they share the same suffix.
 	//
 	// sort.Slice is unstable and the entries above come out of map
 	// iteration, so equal-length names need an explicit tie-break or
 	// the same text translates to different wire forms run to run.
-	// Earlier entries win: the loop below rewrites every occurrence, so
-	// by the time a later entry with the same name is tried, the text
-	// no longer contains it. Precedence is rank (a name shared by a
-	// person and a usergroup resolves to the person), then name, then
-	// replacement to settle same-rank duplicates.
+	// Earlier entries win: TranslateMentionsForSend rewrites every
+	// occurrence, so by the time a later entry with the same name is
+	// tried, the text no longer contains it. Precedence is rank (a name
+	// shared by a person and a usergroup resolves to the person), then
+	// name, then replacement to settle same-rank duplicates.
 	sort.Slice(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
 		if len(a.name) != len(b.name) {
@@ -1166,8 +1695,28 @@ func (m Model) TranslateMentionsForSend(text string) string {
 		}
 		return a.replacement < b.replacement
 	})
+	m.sendEntries = entries
+	return entries
+}
 
-	for _, e := range entries {
+// endsMention reports whether a mention ending at end stops at a word
+// boundary, so #general doesn't match inside #general-help, etc.
+func endsMention(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+	next := text[end]
+	return next == ' ' || next == '\n' || next == '\t' || next == ',' || next == '.' || next == '!' || next == '?' || next == ':' || next == ';' || next == ')' || next == '>'
+}
+
+// TranslateMentionsForSend replaces @DisplayName with <@UserID> and
+// #channel-name with <#CHANNELID> in the text. Both kinds of mention
+// share one translation pass because they share the same word-boundary
+// and longest-first sorting concerns -- e.g., a longer channel name
+// must be tried before a shorter one with the same prefix, and a user
+// named "here" (if such a thing existed) must not match inside @heretic.
+func (m *Model) TranslateMentionsForSend(text string) string {
+	for _, e := range m.sendMentions() {
 		mention := string(e.trigger) + e.name
 		searchFrom := 0
 		for {
@@ -1177,14 +1726,9 @@ func (m Model) TranslateMentionsForSend(text string) string {
 			}
 			idx := searchFrom + rel
 			end := idx + len(mention)
-			// Require a word boundary after the mention so #general
-			// doesn't match inside #general-help, etc.
-			if end < len(text) {
-				next := text[end]
-				if next != ' ' && next != '\n' && next != '\t' && next != ',' && next != '.' && next != '!' && next != '?' && next != ':' && next != ';' && next != ')' && next != '>' {
-					searchFrom = end
-					continue
-				}
+			if !endsMention(text, end) {
+				searchFrom = end
+				continue
 			}
 			text = text[:idx] + e.replacement + text[end:]
 			searchFrom = idx + len(e.replacement)
@@ -1192,6 +1736,88 @@ func (m Model) TranslateMentionsForSend(text string) string {
 	}
 
 	return text
+}
+
+// wireMentionRe matches the mention tokens TranslateMentionsForSend
+// emits, plus the unlabeled forms other clients send: <@UID>,
+// <#CID|name> / <#CID>, <!here> and friends, <!subteam^SID|@handle>.
+var wireMentionRe = regexp.MustCompile(`<@([A-Z0-9]+)(?:\|[^>]*)?>|<#([A-Z0-9]+)(?:\|([^>]*))?>|<!(here|channel|everyone)(?:\|[^>]*)?>|<!subteam\^([A-Z0-9]+)(?:\|[^>]*)?>`)
+
+// MentionsForEdit is the inverse of TranslateMentionsForSend, for
+// seeding the box with a sent message's text: it rewrites each mention
+// token as the "@name" / "#name" a person would type. A token is only
+// rewritten when TranslateMentionsForSend turns the rewritten text back
+// into the same mention; an ID the box doesn't know, a name another
+// mention wins, or a name glued to the text after it stays in wire
+// form, which Slack still accepts.
+func (m *Model) MentionsForEdit(text string) string {
+	locs := wireMentionRe.FindAllStringSubmatchIndex(text, -1)
+	if len(locs) == 0 {
+		return text
+	}
+	entries := m.sendMentions()
+	userNames := make(map[string]string, len(m.reverseNames))
+	for name, id := range m.reverseNames {
+		userNames[id] = name
+	}
+	channelNames := make(map[string]string, len(m.reverseChannels))
+	for name, id := range m.reverseChannels {
+		channelNames[id] = name
+	}
+
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		group := func(i int) string {
+			if loc[2*i] < 0 {
+				return ""
+			}
+			return text[loc[2*i]:loc[2*i+1]]
+		}
+		var typed, want string
+		switch {
+		case group(1) != "":
+			if name := userNames[group(1)]; name != "" {
+				typed, want = "@"+name, "<@"+group(1)+">"
+			}
+		case group(2) != "":
+			id, name := group(2), group(3)
+			if m.reverseChannels[name] != id {
+				name = channelNames[id]
+			}
+			if name != "" {
+				typed, want = "#"+name, "<#"+id+"|"+name+">"
+			}
+		case group(4) != "":
+			typed, want = "@"+group(4), "<!"+group(4)+">"
+		case group(5) != "":
+			if handle := m.userGroups[group(5)]; handle != "" {
+				typed, want = "@"+handle, "<!subteam^"+group(5)+"|@"+handle+">"
+			}
+		}
+		if typed == "" || !translatesTo(entries, typed+text[loc[1]:], want) {
+			continue
+		}
+		b.WriteString(text[last:loc[0]])
+		b.WriteString(typed)
+		last = loc[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// translatesTo reports whether TranslateMentionsForSend, given the
+// entries from sendMentions, rewrites the mention at the start of s as
+// want: the first entry whose needle starts s at a word boundary is the
+// one it applies there.
+func translatesTo(entries []sendMention, s, want string) bool {
+	for _, e := range entries {
+		needle := string(e.trigger) + e.name
+		if strings.HasPrefix(s, needle) && endsMention(s, len(needle)) {
+			return e.replacement == want
+		}
+	}
+	return false
 }
 
 // MentionPickerView returns the rendered mention picker dropdown, or "" if not active.
@@ -1216,6 +1842,13 @@ func (m *Model) SetEmojiContext(ctx emojipicker.EmojiContext) {
 	m.emojiPicker.SetEmojiContext(ctx)
 }
 
+// SetEmojiFrecency forwards the user's emoji history to the underlying
+// autocomplete picker, which lists frecent matches first.
+func (m *Model) SetEmojiFrecency(f emoji.Frecency) {
+	m.emojiPicker.SetFrecency(f)
+	m.dirty()
+}
+
 // SetEmojiCustoms forwards the workspace customs map to the underlying
 // autocomplete picker so URL lookup at View() time can resolve custom
 // emoji names. Called from App.SetCustomEmoji when CustomEmojisLoadedMsg
@@ -1226,6 +1859,46 @@ func (m *Model) SetEmojiCustoms(customs map[string]string) {
 
 // IsEmojiActive returns whether the emoji picker is currently showing.
 func (m Model) IsEmojiActive() bool { return m.emojiActive }
+
+// EmojiPopupRows returns how many result rows the open emoji popup
+// draws. 0 when it is closed.
+func (m Model) EmojiPopupRows() int {
+	if !m.emojiActive {
+		return 0
+	}
+	return len(m.emojiPicker.Filtered())
+}
+
+// ClickEmojiRow inserts the emoji on the popup's content row (0 is the
+// first result below the popup border) and closes the picker.
+func (m *Model) ClickEmojiRow(row int) bool {
+	if !m.emojiActive || !m.emojiPicker.SelectRow(row) {
+		return false
+	}
+	entry, ok := m.emojiPicker.SelectedEntry()
+	if !ok {
+		return false
+	}
+	m.insertEmoji(entry.Name)
+	m.emojiActive = false
+	m.emojiPicker.Close()
+	m.autoGrow()
+	return true
+}
+
+// ScrollEmojiPopup moves the emoji highlight one row, for a wheel notch
+// over the popup.
+func (m *Model) ScrollEmojiPopup(up bool) bool {
+	if !m.emojiActive {
+		return false
+	}
+	if up {
+		m.emojiPicker.MoveUp()
+	} else {
+		m.emojiPicker.MoveDown()
+	}
+	return true
+}
 
 // CloseEmoji dismisses the emoji picker without selecting.
 func (m *Model) CloseEmoji() {
@@ -1392,8 +2065,10 @@ func (m *Model) insertEmoji(name string) {
 	if pos < len(val) {
 		after = val[pos:]
 	}
-	newText := before + ":" + name + ": " + after
-	m.input.SetValue(newText)
+	inserted := ":" + name + ": "
+	m.input.SetValue(before + inserted + after)
+	// SetValue parks the cursor at the end of the whole draft.
+	m.setInputCursor(len(before) + len(inserted))
 }
 
 // formatChipSize formats a byte count as "12 KB", "3.4 MB", or "<1 KB".
@@ -1418,12 +2093,16 @@ func formatChipSize(size int64) string {
 // While uploading, chips render in muted color so the user can see
 // they're in flight.
 func (m Model) renderChips(width int) string {
-	if len(m.pending) == 0 {
+	return renderChips(m.pending, m.uploading, width)
+}
+
+func renderChips(pending []core.PendingAttachment, muted bool, width int) string {
+	if len(pending) == 0 {
 		return ""
 	}
 	bg := styles.SurfaceDark
 	fg := styles.TextPrimary
-	if m.uploading {
+	if muted {
 		fg = styles.TextMuted
 	}
 
@@ -1435,7 +2114,7 @@ func (m Model) renderChips(width int) string {
 
 	const maxNameLen = 32
 	var rendered []string
-	for _, p := range m.pending {
+	for _, p := range pending {
 		name := p.Filename
 		runes := []rune(name)
 		if len(runes) > maxNameLen {
@@ -1447,6 +2126,16 @@ func (m Model) renderChips(width int) string {
 
 	row := lipgloss.JoinHorizontal(lipgloss.Top, rendered...)
 	return lipgloss.NewStyle().MaxWidth(width).Render(row)
+}
+
+// chipKey identifies what renderChips draws for pending, so a cached
+// render is dropped when an attachment is swapped for another.
+func chipKey(pending []core.PendingAttachment) string {
+	var b strings.Builder
+	for _, p := range pending {
+		fmt.Fprintf(&b, "%d:%s\x00", p.Size, p.Filename)
+	}
+	return b.String()
 }
 
 // renderBroadcastHint returns the "also send to channel" indicator
@@ -1464,30 +2153,43 @@ func (m Model) renderBroadcastHint(width int, innerBG color.Color) string {
 		Render(fmt.Sprintf("↪ also send to #%s  (ctrl+o to cancel)", m.channelName))
 }
 
+// composeInnerWidth is the content width of a composer of the given
+// width: ComposeBox has BorderLeft(1) + Padding(1,1,1,1), 3 columns.
+func composeInnerWidth(width int) int {
+	return max(width-3, 1)
+}
+
+// composeFrame draws a composer's body in its box, under its chips.
+// lipgloss Width includes padding but excludes the border, so the box
+// is (width-1) + 1 = width wide.
+func composeFrame(style lipgloss.Style, width int, body, chips string) string {
+	box := style.Width(width - 1).Render(body)
+	if chips == "" {
+		return box
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, chips, box)
+}
+
 func (m Model) View(width int, focused bool) string {
-	chips := m.renderChips(width)
+	innerWidth := composeInnerWidth(width)
 
-	// ComposeBox has BorderLeft(1) + Padding(1,1,1,1) = 3 chars overhead.
-	// lipgloss Width includes padding but excludes border.
-	// Total rendered = Width + border = (width-1) + 1 = width.
-	innerWidth := width - 3 // content area: width - border(1) - padding(2)
-	if innerWidth < 1 {
-		innerWidth = 1
-	}
-
-	var style = styles.ComposeBox.Width(width - 1)
-	if focused {
-		style = styles.ComposeInsert.Width(width - 1)
-	}
-
-	// Pick the inner background to match the outer style: ComposeInsertBG
-	// when focused, SurfaceDark when not. Without this, the textarea's
-	// internal Inline(true) styles only paint behind text and the row's
-	// trailing whitespace shows the WRONG bg.
+	// Insert mode paints the box with InsertFill: the selected-message
+	// gray, or colors.compose_insert_bg when a theme sets it.
+	style := styles.ComposeBox
 	innerBG := styles.SurfaceDark
 	if focused {
-		innerBG = styles.ComposeInsertBG
+		innerBG = styles.InsertFill()
+		style = style.
+			BorderForeground(styles.SelectionBorderColor(true)).
+			BorderBackground(innerBG).
+			Background(innerBG)
 	}
+	// The copy's textarea, so a focused render fills the glyphs too.
+	// The caller's model keeps the SurfaceDark styles.
+	m.setInputBackground(innerBG)
+
+	// The textarea's Inline(true) styles only paint behind text; this
+	// wrapper fills the rest of the row with the same background.
 
 	var content string
 	// If empty and unfocused, render placeholder manually with correct background.
@@ -1499,9 +2201,8 @@ func (m Model) View(width int, focused bool) string {
 			Width(innerWidth).
 			Render(m.input.Placeholder)
 	} else {
-		// Wrap textarea output with full-width tinted background.
-		// The textarea's internal styles use Inline(true) which only covers text,
-		// not the full line width. This wrapper ensures consistent background.
+		// Wrap textarea output with the box fill. The textarea's internal
+		// styles use Inline(true), which only covers text, not the full line.
 		content = lipgloss.NewStyle().
 			Background(innerBG).
 			Foreground(styles.TextPrimary).
@@ -1509,14 +2210,8 @@ func (m Model) View(width int, focused bool) string {
 			Render(m.input.View())
 	}
 
-	hint := m.renderBroadcastHint(innerWidth, innerBG)
-	if hint != "" {
+	if hint := m.renderBroadcastHint(innerWidth, innerBG); hint != "" {
 		content = content + "\n" + hint
 	}
-	box := style.Render(content)
-
-	if chips == "" {
-		return box
-	}
-	return lipgloss.JoinVertical(lipgloss.Left, chips, box)
+	return composeFrame(style, width, content, m.renderChips(width))
 }

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/schwagner/mtx/internal/slackurl"
 	"github.com/schwagner/mtx/internal/usergroups"
 )
 
@@ -40,9 +41,10 @@ func usergroupDisplay(groups map[string]string, id, label string) string {
 //	<#C1>            -> #name via resolveChannel, or #C1 when unknown
 //	<url|label>      -> label
 //	<url>            -> url (mailto: scheme dropped from display)
+//	<slack://user?…|@Ada> -> @Ada (unlabeled: @name / #name via the resolvers)
 //	<!here> etc.     -> @here / @channel / @everyone
 //	<!subteam^S1|@eng> -> @eng (unlabeled form -> @group)
-//	<!date^..|fall>  -> fall
+//	<!date^..|fall>  -> local-formatted date (fallback on malformed)
 //	&amp; &lt; &gt;  -> & < >
 //
 // Either resolver may be nil; unknown IDs fall back to the raw ID.
@@ -56,9 +58,7 @@ func FlattenMrkdwnWithUserGroups(text string, resolveUser, resolveChannel func(i
 	// Date tokens first: their payload never contains other entity
 	// forms, and handling them up front keeps specialMentionRe from
 	// having to exclude `<!date...>`.
-	text = dateTokenRe.ReplaceAllStringFunc(text, func(match string) string {
-		return dateTokenRe.FindStringSubmatch(match)[1]
-	})
+	text = dateTokenRe.ReplaceAllStringFunc(text, renderDateToken)
 
 	text = linkWithLabelRe.ReplaceAllStringFunc(text, func(match string) string {
 		return linkWithLabelRe.FindStringSubmatch(match)[2]
@@ -66,6 +66,10 @@ func FlattenMrkdwnWithUserGroups(text string, resolveUser, resolveChannel func(i
 	text = linkBareRe.ReplaceAllStringFunc(text, func(match string) string {
 		url := linkBareRe.FindStringSubmatch(match)[1]
 		return strings.TrimPrefix(url, "mailto:")
+	})
+	text = slackurl.DeepLinkTokenRe.ReplaceAllStringFunc(text, func(match string) string {
+		parts := slackurl.DeepLinkTokenRe.FindStringSubmatch(match)
+		return slackurl.DeepLinkLabel(parts[1], parts[2], resolveUser, resolveChannel)
 	})
 
 	// Labeled user mentions before bare ones: userMentionRe's

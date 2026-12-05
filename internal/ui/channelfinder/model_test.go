@@ -402,6 +402,34 @@ func TestUpsertReplacesByIDAndPreservesLastVisited(t *testing.T) {
 	}
 }
 
+func TestUpsertKeepsNewestLastVisited(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		incoming int64
+		want     int64
+	}{
+		{"omitted", 0, 500},
+		{"stale workspace row", 10, 500},
+		{"same visit", 500, 500},
+		{"newer visit", 600, 600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New()
+			m.SetItems([]core.ChannelFinderItem{
+				{ID: "D1", Name: "U1", Type: "dm", Joined: true, LastVisited: 10},
+				{ID: "D2", Name: "Bob", Type: "dm", Joined: true, LastVisited: 100},
+			})
+			m.UpdateLastVisited("D1", 500)
+			m.Open()
+			m.Upsert(core.ChannelFinderItem{ID: "D1", Name: "Alice", Type: "dm", Joined: true, LastVisited: tc.incoming})
+			got := m.FilteredItems()
+			if len(got) != 2 || got[0].ID != "D1" || got[0].Name != "Alice" || got[0].LastVisited != tc.want {
+				t.Fatalf("finder after repair = %+v, want Alice first with LastVisited %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestUpsertConvertsBrowseableEntryInPlace(t *testing.T) {
 	m := New()
 	m.SetBrowseable([]core.ChannelFinderItem{{ID: "C9", Name: "announcements", Type: "channel", Joined: false}})
@@ -820,6 +848,31 @@ func TestFilterAccentInsensitive(t *testing.T) {
 	}
 }
 
+// TestSyntheticItemsKeepRegistrationOrder verifies that several synthetic
+// destinations stay in the order they were registered. Name order would
+// put Drafts above Threads, and a recent channel would sort first if the
+// synthetic pin did not win.
+func TestSyntheticItemsKeepRegistrationOrder(t *testing.T) {
+	m := New()
+	m.SetSyntheticItems([]core.ChannelFinderItem{
+		{ID: ThreadsViewID, Name: "Threads", Type: "threads", Joined: true},
+		{ID: DraftsViewID, Name: "Drafts", Type: "drafts", Joined: true},
+	})
+	m.SetItems([]core.ChannelFinderItem{
+		{ID: "C1", Name: "aaa", Type: "channel", Joined: true, LastVisited: 9999},
+	})
+	m.Open()
+
+	got := m.FilteredItems()
+	if len(got) != 3 || got[0].ID != ThreadsViewID || got[1].ID != DraftsViewID || got[2].ID != "C1" {
+		names := make([]string, len(got))
+		for i, it := range got {
+			names[i] = it.Name
+		}
+		t.Fatalf("order = %v, want Threads, Drafts, then the channel", names)
+	}
+}
+
 // TestSyntheticItemsPinnedAtTopEmptyQuery verifies that synthetic
 // destinations (e.g. the Threads view) sort above all real channels under
 // empty-query, regardless of LastVisited. This is what makes the entry
@@ -953,5 +1006,21 @@ func TestSyntheticItemMatchesByName(t *testing.T) {
 	if m.items[m.filtered[0]].ID != ThreadsViewID {
 		t.Errorf("want first match = synthetic Threads, got %q",
 			m.items[m.filtered[0]].Name)
+	}
+}
+
+// TestHandleKey_NonASCIIQuery: a multi-byte rune is typed into the
+// query, and backspace removes the whole rune, not its last byte (#187).
+func TestHandleKey_NonASCIIQuery(t *testing.T) {
+	m := New()
+	m.Open()
+	m.HandleKey("中")
+	m.HandleKey("文")
+	if m.query != "中文" {
+		t.Fatalf("query = %q, want %q", m.query, "中文")
+	}
+	m.HandleKey("backspace")
+	if m.query != "中" {
+		t.Errorf("after backspace query = %q, want %q", m.query, "中")
 	}
 }

@@ -34,7 +34,7 @@ func setupAvatars(app *ui.App, src avatarSource, fetcher *imgpkg.Fetcher, proto 
 	}
 	app.SetAvatarService(core.NewAvatarService(func(userID string) string {
 		return lazyAvatar(cache, src, userID)
-	}))
+	}, nil))
 	return cache
 }
 

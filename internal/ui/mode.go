@@ -21,9 +21,17 @@ const (
 	ModeLinkPicker
 	ModeWorkspaceSearch
 	ModeUserProfile
+	ModeMarks
+	ModeDrafts
+	ModeSuppressed
+	ModeOpenSlackLink
+	ModeAppView
+	ModeStatusDialog
+	ModeSidebarFilter
 	// ModeComposeNormal is vi normal mode inside a composer
 	// (compose.vim_mode): keys edit the draft instead of navigating.
 	ModeComposeNormal
+	modeCount // must stay last: the number of modes
 )
 
 // composing reports whether keys go to a composer: typed in insert
@@ -54,7 +62,13 @@ func (m Mode) IsModalOverlay() bool {
 		ModeReactionsView,
 		ModeLinkPicker,
 		ModeWorkspaceSearch,
-		ModeUserProfile:
+		ModeUserProfile,
+		ModeMarks,
+		ModeDrafts,
+		ModeSuppressed,
+		ModeOpenSlackLink,
+		ModeAppView,
+		ModeStatusDialog:
 		return true
 	default:
 		return false
@@ -97,6 +111,20 @@ func (m Mode) String() string {
 		return "WS-SEARCH"
 	case ModeUserProfile:
 		return "PROFILE"
+	case ModeMarks:
+		return "MARKS"
+	case ModeDrafts:
+		return "DRAFTS"
+	case ModeSuppressed:
+		return "HIDDEN"
+	case ModeOpenSlackLink:
+		return "OPEN LINK"
+	case ModeAppView:
+		return "APP VIEW"
+	case ModeStatusDialog:
+		return "SET STATUS"
+	case ModeSidebarFilter:
+		return "FILTER"
 	case ModeComposeNormal:
 		return "COMPOSE"
 	default:

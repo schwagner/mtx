@@ -21,14 +21,17 @@ type ForwardResult struct {
 
 // MessageItem is one message as the TUI displays it.
 type MessageItem struct {
-	TS          string
-	UserName    string
-	UserID      string
-	Text        string
-	Timestamp   string // formatted display time (e.g. "3:04 PM")
-	DateStr     string // date string for grouping (e.g. "2026-04-23")
-	ThreadTS    string
-	ReplyCount  int
+	TS         string
+	UserName   string
+	UserID     string
+	Text       string
+	Timestamp  string // formatted display time (e.g. "3:04 PM")
+	DateStr    string // date string for grouping (e.g. "2026-04-23")
+	ThreadTS   string
+	ReplyCount int
+	// ReplyUsers are the thread's repliers (Slack's reply_users), drawn
+	// as small avatars on the channel pane's reply row.
+	ReplyUsers  []string
 	Reactions   []ReactionItem
 	Attachments []Attachment
 	IsEdited    bool
@@ -37,8 +40,9 @@ type MessageItem struct {
 	// zero value shows nothing.
 	Delivery Delivery
 	// Subtype mirrors Slack's `subtype` field on a message event.
-	// Currently we only act on "thread_broadcast" (a thread reply that
-	// was also sent to the channel) so we can render a label above it.
+	// We act on "thread_broadcast" (a thread reply that was also sent to
+	// the channel), to render a label above it, and on "me_message" (a
+	// /me line), to render its body in italics.
 	Subtype string
 
 	// Blocks holds parsed Slack Block Kit blocks. Rendered between
@@ -49,6 +53,34 @@ type MessageItem struct {
 	// `attachments` field (color stripe + title + fields style bot
 	// cards). Rendered after Blocks.
 	LegacyAttachments []blocks.LegacyAttachment
+
+	// Ephemeral is set for a message only the current user can see
+	// (Slack's is_ephemeral). It is never cached and never a
+	// read-marking target; Slack does not return it from history.
+	Ephemeral bool
+
+	// BotID is the Slack bot_id of the app that posted the message, empty
+	// for a person's message. Sent as service_id when one of its buttons
+	// is pressed.
+	BotID string
+
+	// HuddleRoom is the room object of a huddle_thread message (nil
+	// for every other message, and for a huddle message whose room was
+	// never captured).
+	HuddleRoom *HuddleRoom
+}
+
+// ApplyChange takes the content fields of c, a message_changed echo of
+// this message: Text, IsEdited, Blocks, LegacyAttachments and
+// Attachments. Everything else (reactions, reply count, author, time) is
+// kept, because the echo does not carry it. The one place that decides
+// which fields a change replaces; both panes call it.
+func (m *MessageItem) ApplyChange(c MessageItem) {
+	m.Text = c.Text
+	m.IsEdited = c.IsEdited
+	m.Blocks = c.Blocks
+	m.LegacyAttachments = c.LegacyAttachments
+	m.Attachments = c.Attachments
 }
 
 // Delivery is the progress of an own message toward its recipients.
@@ -127,6 +159,9 @@ type ChannelFinderItem struct {
 	Type     string // channel, dm, group_dm, private, threads
 	Presence string // for DMs: active, away
 	Joined   bool   // true if the user is already a member; false for browseable public channels
+	// DMUserID is the peer's user ID for a one-to-one DM or app DM, empty
+	// for everything else. Hiding deactivated users matches on it.
+	DMUserID string
 	// LastVisited is the unix timestamp (seconds) of the user's most
 	// recent visit to this channel; 0 means never visited. Drives the
 	// recency-based sort used by filter(): empty-query order is by
@@ -169,6 +204,11 @@ const (
 	PresenceSnooze       // SnoozeMinutes is set
 	PresenceCustomSnooze // opens the custom-snooze input; never reaches the engine
 	PresenceEndDND
+	PresenceSetWFH      // custom status preset: "Working from home"
+	PresenceSetVacation // custom status preset: "On vacation"
+	PresenceClearStatus // clears the profile status text/emoji; leaves presence/DND alone
+	PresenceSetCustom   // opens the status dialog; the status itself goes through SetCustomStatus
+	PresenceSetRecent   // re-applies a recent status from Slack's list; goes through SetCustomStatus
 )
 
 // ThemeScope identifies whether a theme selection should be saved to
@@ -186,6 +226,11 @@ const (
 type ReadState struct {
 	LastReadTS string
 	HasUnread  bool
+	// LatestTS is the newest message timestamp the cache recorded for
+	// the conversation (channels.latest_synced_ts), or empty when none
+	// is known. DM ordering uses it before LastReadTS so a recent
+	// message outranks an older read mark.
+	LatestTS string
 	// MentionCount is the number of unread direct mentions: an explicit
 	// @user or an @here/@channel/@everyone broadcast. For DMs and group
 	// DMs (Slack's ims and mpims), client.counts is believed to report
@@ -228,6 +273,7 @@ type ActivityItem struct {
 	ThreadTS  string // set for thread_v2 (== thread root)
 	AuthorID  string // message author (mentions); "" when unknown
 	Reaction  string // emoji short name, for message_reaction only
+	Subtype   string // saved_reminder's item_type ("reminder"); "" for other types
 }
 
 // ActivityMessage is a hydrated message body for one activity ref
@@ -256,6 +302,11 @@ type UserProfile struct {
 	TZAbbrev                                      string // "PDT"; "" when none or numeric
 	TZOffset                                      int    // seconds east of UTC
 	IsBot, Deleted                                bool
+	// HuddleChannelID is the conversation the user's huddle is in,
+	// from users.info's huddle_state_channel_id. Empty when they are
+	// not in a huddle or Slack did not send it; the huddle state
+	// itself decides whether a link may be offered, never this field.
+	HuddleChannelID string
 }
 
 // RateLimitedError is how adapters report Slack rate limiting, so the
@@ -267,6 +318,27 @@ type RateLimitedError struct {
 func (e *RateLimitedError) Error() string {
 	return fmt.Sprintf("rate limited, retry after %s", e.RetryAfter)
 }
+
+// CommandError is how adapters report Slack refusing a slash command
+// (chat.command's {"ok":false,"error":Code}), so the UI never parses
+// Slack error strings. Code is Slack's, e.g. "unknown_command".
+type CommandError struct {
+	Code string
+}
+
+func (e *CommandError) Error() string { return e.Code }
+
+// AttachmentRefusedError is how adapters report that a link preview was
+// certainly not removed: Slack refused (an ok:false that leaves nothing
+// done), rate limited the call, or the call was never sent. Reason is
+// Slack's error code, or a few words when there is none. Any other error
+// from MessageService.RemoveAttachment leaves it unknown whether Slack
+// acted.
+type AttachmentRefusedError struct {
+	Reason string
+}
+
+func (e *AttachmentRefusedError) Error() string { return e.Reason }
 
 // Theme holds the user's color overrides from config.
 type Theme struct {
@@ -280,4 +352,22 @@ type Theme struct {
 	Text        string `toml:"text"`
 	TextMuted   string `toml:"text_muted"`
 	Border      string `toml:"border"`
+}
+
+// RecentStatus is one entry of the user's recent statuses, as Slack's
+// own clients list them (users.customStatus.list). Emoji is ":name:" or
+// "". Created and Expire are Unix seconds; Expire is 0 when the status
+// never cleared.
+type RecentStatus struct {
+	Text, Emoji     string
+	Created, Expire int64
+}
+
+// Expiry is when this status clears if set again at now: the same
+// length as the first time, or 0 when it had none.
+func (r RecentStatus) Expiry(now time.Time) int64 {
+	if r.Created <= 0 || r.Expire <= r.Created {
+		return 0
+	}
+	return now.Unix() + r.Expire - r.Created
 }

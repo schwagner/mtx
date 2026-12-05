@@ -13,15 +13,15 @@
 package activityview
 
 import (
+	"io"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/muesli/reflow/truncate"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/schwagner/mtx/internal/core"
+	"github.com/schwagner/mtx/internal/ui/cardlist"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
@@ -34,6 +34,10 @@ const (
 	cardContentLines = 2
 	cardStride       = cardContentLines + 1
 )
+
+// reminderHint fills line 2 of a Slack reminder's card: the feed carries
+// no reminder text.
+const reminderHint = "Open Slack to see this reminder"
 
 // Local styles, kept package-private and built from the shared color tokens
 // so theme changes propagate via styles.Apply().
@@ -61,7 +65,7 @@ var thickLeftBorder = lipgloss.Border{Left: "▌"}
 
 func borderInvisStyle() lipgloss.Style {
 	return lipgloss.NewStyle().
-		BorderStyle(thickLeftBorder).BorderLeft(true).
+		BorderStyle(styles.InvisibleLeftBorder()).BorderLeft(true).
 		BorderForeground(styles.Background).
 		BorderBackground(styles.Background)
 }
@@ -85,6 +89,8 @@ type Model struct {
 	channelNames map[string]string
 	channelTypes map[string]string
 	selfUserID   string
+	emoji        messages.EmojiContext
+	flushes      []func(io.Writer) error
 
 	// bodies holds hydrated message text/author for each item ref,
 	// keyed by core.ActivityMsgKey(channelID, ts). Filled by SetBodies
@@ -106,7 +112,20 @@ type Model struct {
 	snappedSelection int
 	hasSnapped       bool
 
+	// linkHits are the OSC 8 links of the card lines last rendered:
+	// absolute flat line, display columns and URL. Clicks on a card
+	// first ask for a link, then select/open the card.
+	linkHits []activityLinkHit
+
 	version int64
+}
+
+// activityLinkHit is one link's footprint in the Activity list's flat
+// line coordinates (the row the click math already uses).
+type activityLinkHit struct {
+	line             int
+	colStart, colEnd int
+	url              string
 }
 
 // New creates an empty Model. userNames resolves actor IDs to display names;
@@ -158,6 +177,35 @@ func (m *Model) SetUserNames(names map[string]string) {
 	m.userNames = names
 	m.dirty()
 }
+
+// SetEmojiContext gives the cards the workspace's custom emoji map and
+// image placement context, so a body shortcode renders as the same
+// glyph or image it does in the message pane. The image fetches land
+// later and are collected as EmojiFlushes for the App to upload.
+func (m *Model) SetEmojiContext(ctx messages.EmojiContext) {
+	m.emoji = ctx
+	m.flushes = nil
+	m.dirty()
+}
+
+// SetEmojiCustoms updates only the workspace custom emoji map, the same
+// partial update the panes take when emoji.list lands after the initial
+// context.
+func (m *Model) SetEmojiCustoms(customs map[string]string) {
+	m.emoji.Customs = customs
+	m.dirty()
+}
+
+// HandleEmojiImageReady invalidates the rendered cards when an emoji
+// image fetch settles, so the next View places the warm image. The
+// emoji context itself is unchanged: replacing it with the App's saved
+// context here would drop the workspace customs map that arrived after
+// that context was captured.
+func (m *Model) HandleEmojiImageReady(string) { m.dirty() }
+
+// Flushes returns the kitty uploads for the images the last View
+// placed. The App writes them, like the message pane's flushes.
+func (m *Model) Flushes() []func(io.Writer) error { return m.flushes }
 
 // PatchUserName records a display name resolved after SetUserNames and
 // bumps the version when a card shows that user (as actor, hydrated
@@ -398,6 +446,35 @@ func (m *Model) ClickAt(rowY int) bool {
 	return true
 }
 
+// HitTestLink returns the URL of the hyperlink at (rowY, col) in the
+// last View's coordinates. The column is display-based, matching the
+// frame's cells.
+func (m *Model) HitTestLink(rowY, col int) (string, bool) {
+	if rowY < 0 {
+		return "", false
+	}
+	absLine := m.yOffset + rowY
+	for _, h := range m.linkHits {
+		if h.line == absLine && col >= h.colStart && col < h.colEnd {
+			return h.url, true
+		}
+	}
+	return "", false
+}
+
+// SelectedBody returns the hydrated body of the selected item, when its
+// messages.list fetch has landed. The Activity panel's copy and link
+// keys use it; the App's content panes cannot, they are showing another
+// conversation behind this view.
+func (m *Model) SelectedBody() (core.ActivityMessage, bool) {
+	it, ok := m.SelectedItem()
+	if !ok {
+		return core.ActivityMessage{}, false
+	}
+	body, ok := m.bodies[core.ActivityMsgKey(it.ChannelID, it.TS)]
+	return body, ok
+}
+
 // UnreadCount returns the number of items currently flagged unread.
 func (m *Model) UnreadCount() int {
 	n := 0
@@ -407,6 +484,24 @@ func (m *Model) UnreadCount() int {
 		}
 	}
 	return n
+}
+
+// SetItemRead sets the read state of the item with the given key and
+// reports whether there was one: the list may have been refetched since
+// the caller took the item. The item stays in the list either way; with
+// the unread-only filter on, it goes on the next fetch.
+func (m *Model) SetItemRead(key string, read bool) bool {
+	for i := range m.items {
+		if m.items[i].Key != key {
+			continue
+		}
+		if m.items[i].IsUnread == read {
+			m.items[i].IsUnread = !read
+			m.dirty()
+		}
+		return true
+	}
+	return false
 }
 
 func (m *Model) clampSelection() {
@@ -423,6 +518,11 @@ func (m *Model) clampSelection() {
 // View renders the activity list to `height` lines, each `width` columns
 // wide. Argument order matches sidebar.View / thread.View (height first).
 func (m *Model) View(height, width int) string {
+	// Link footprints are per frame: only what this View draws can be
+	// clicked. Clear before the empty-list return too, or a refresh that
+	// empties the feed leaves the previous cards' links live.
+	m.linkHits = m.linkHits[:0]
+	m.flushes = m.flushes[:0]
 	if width < 1 {
 		width = 1
 	}
@@ -514,6 +614,11 @@ func (m *Model) renderLines(start, end, width int) []string {
 		for j, line := range [cardContentLines]string{l1, l2} {
 			if abs := base + j; abs >= start && abs < end {
 				out = append(out, line)
+				for _, sp := range messages.ScanOsc8Spans([]string{line}) {
+					m.linkHits = append(m.linkHits, activityLinkHit{
+						line: abs, colStart: sp.ColStart, colEnd: sp.ColEnd, url: sp.URL,
+					})
+				}
 			}
 		}
 		if sep := base + cardContentLines; i < len(m.items)-1 && sep >= start && sep < end {
@@ -591,7 +696,14 @@ func (m *Model) renderCard(it core.ActivityItem, width int, selected bool) (stri
 	// Render the body the way the Threads view and message pane do, then
 	// fold it onto one line: a card has exactly cardContentLines lines,
 	// so a newline in the message would desync the windowing/click math.
-	opts := messages.RenderSlackMarkdownOpts{UserNames: m.userNames, ChannelNames: m.channelNames}
+	opts := messages.RenderSlackMarkdownOpts{
+		UserNames:    m.userNames,
+		ChannelNames: m.channelNames,
+		PlaceCtx:     m.emoji.PlaceCtx,
+		EmojiCells:   m.emoji.Cells,
+		Customs:      m.emoji.Customs,
+		EmojiFlushes: &m.flushes,
+	}
 	preview := ""
 	if body.Text != "" {
 		preview = messages.RenderSlackMarkdownWith(body.Text, opts)
@@ -607,6 +719,9 @@ func (m *Model) renderCard(it core.ActivityItem, width int, selected bool) (stri
 	// The renderer leaves plain text unstyled, so set the base text colour
 	// here (the message pane does the same via styles.MessageText). Only
 	// the foreground: a background would paint over the selection tint.
+	if it.Type == "saved_reminder" && preview == "" {
+		preview = mutedStyle().Render(reminderHint)
+	}
 	preview = strings.ReplaceAll(preview, "\n", " ")
 	if selected {
 		// The renderer restores the theme background after each styled
@@ -626,11 +741,12 @@ func (m *Model) renderCard(it core.ActivityItem, width int, selected bool) (stri
 
 // contextLabel renders the natural-language activity context for line 1:
 // "Mention in #ch" / "Thread in #ch" / "Reacted in #ch" / "DM" (no channel
-// for DMs). Empty for unknown types.
+// for DMs). An unrecognised type is labelled with the type itself; see
+// fallbackVerb.
 func (m *Model) contextLabel(it core.ActivityItem) string {
 	verb := contextVerb(it.Type)
 	if verb == "" {
-		return ""
+		verb = fallbackVerb(it.Type)
 	}
 	if isDMItem(it.Type) {
 		return mutedStyle().Render(verb)
@@ -668,9 +784,23 @@ func contextVerb(itemType string) string {
 		return "Reacted"
 	case "dm", "bot_dm_bundle":
 		return "DM"
+	case "saved_reminder":
+		return "Reminder"
 	default:
 		return ""
 	}
+}
+
+// fallbackVerb labels an item type contextVerb does not know, from the
+// type itself ("saved_reminder" -> "Saved reminder"). Such an item may
+// carry no message ref, leaving the card no author and no body, so
+// without this label it rendered as a blank row (issue #285).
+func fallbackVerb(itemType string) string {
+	if itemType == "" {
+		return "Unknown activity"
+	}
+	s := strings.ReplaceAll(itemType, "_", " ")
+	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 // authorStyle renders the actor name in bold so it anchors the card.
@@ -719,7 +849,8 @@ func (m *Model) wrapLine(line string, contentWidth int, selected bool) string {
 
 // activityGlyph returns the leading glyph for a row keyed on the item type:
 // "@" for mentions, the sidebar's thread flag for thread replies, a star
-// for reactions, and the sidebar's DM dot for DMs. Each is one column wide
+// for reactions, the sidebar's DM dot for DMs, and a clock face for
+// reminders. Each is one column wide
 // and has no colour-emoji form, so terminals agree on its width. Pure (no
 // styling) so it can be unit-tested.
 func activityGlyph(itemType string) string {
@@ -733,6 +864,8 @@ func activityGlyph(itemType string) string {
 		return "✦"
 	case "dm", "bot_dm_bundle":
 		return "●"
+	case "saved_reminder":
+		return "◷"
 	default:
 		return "•"
 	}
@@ -779,33 +912,11 @@ func (m *Model) resolveUser(uid string) string {
 // formatRelTime parses a Slack-style "1700000000.000000" timestamp and
 // returns a coarse "Nm ago" / "Nh ago" / "Nd ago" string. Empty /
 // unparseable inputs return "".
-func formatRelTime(ts string) string {
-	if ts == "" {
-		return ""
-	}
-	secStr := ts
-	if dot := strings.IndexByte(ts, '.'); dot >= 0 {
-		secStr = ts[:dot]
-	}
-	sec, err := strconv.ParseInt(secStr, 10, 64)
-	if err != nil {
-		return ""
-	}
-	d := time.Since(time.Unix(sec, 0))
-	switch {
-	case d < time.Minute:
-		return "now"
-	case d < time.Hour:
-		return strconv.Itoa(int(d/time.Minute)) + "m ago"
-	case d < 24*time.Hour:
-		return strconv.Itoa(int(d/time.Hour)) + "h ago"
-	default:
-		return strconv.Itoa(int(d/(24*time.Hour))) + "d ago"
-	}
-}
+func formatRelTime(ts string) string { return cardlist.RelTimeTS(ts) }
 
-// clipToWidth truncates an already-styled string to at most `width` display
-// columns (trailing ellipsis) without padding short strings.
+// clipToWidth cuts s to width display columns. ansi.Truncate keeps
+// escape sequences (SGR and OSC 8) whole, so a clipped card keeps its
+// link styling and hyperlink instead of a half-written sequence.
 func clipToWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -813,5 +924,5 @@ func clipToWidth(s string, width int) string {
 	if lipgloss.Width(s) <= width {
 		return s
 	}
-	return truncate.StringWithTail(s, uint(width), "…")
+	return ansi.Truncate(s, width, "…")
 }

@@ -1,7 +1,7 @@
 # mtx
 
 A keyboard-driven terminal client for [Matrix](https://matrix.org) with
-end-to-end encryption, built from [slk](https://github.com/gammons/slk)'s TUI.
+end-to-end encryption, built from [slk](https://github.com/schwagner/mtx)'s TUI.
 
 mtx keeps slk's layout and keybindings (sidebar, message pane, thread pane,
 vim-style modes, fuzzy finder, themes) and replaces the Slack engine with a

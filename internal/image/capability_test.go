@@ -72,8 +72,6 @@ func TestDetect_TmuxRecoversKittyViaClientTerm(t *testing.T) {
 	}{
 		{"xterm-kitty", "kitty"},
 		{"xterm-ghostty", "ghostty"},
-		{"wezterm", "wezterm"},
-		{"WezTerm", "wezterm capitalized"},
 	}
 	tmuxEnv := Env{TMUX: "/tmp/tmux", Term: "tmux-256color", TermProgram: "tmux"}
 	for _, tc := range cases {
@@ -81,6 +79,28 @@ func TestDetect_TmuxRecoversKittyViaClientTerm(t *testing.T) {
 			withTmuxClientTerm(t, tc.clientTerm)
 			if got := Detect(tmuxEnv, "auto"); got != ProtoKitty {
 				t.Errorf("tmux client=%q: want kitty, got %v", tc.clientTerm, got)
+			}
+		})
+	}
+}
+
+// WezTerm as the tmux client is not a kitty host for slk: it lacks the
+// unicode-placeholder extension the kitty renderer draws with, so it
+// falls through to halfblock like any unknown outer terminal.
+func TestDetect_TmuxWezTermClientIsHalfBlock(t *testing.T) {
+	cases := []struct {
+		clientTerm string
+		desc       string
+	}{
+		{"wezterm", "wezterm"},
+		{"WezTerm", "wezterm capitalized"},
+	}
+	tmuxEnv := Env{TMUX: "/tmp/tmux", Term: "tmux-256color", TermProgram: "tmux"}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			withTmuxClientTerm(t, tc.clientTerm)
+			if got := Detect(tmuxEnv, "auto"); got != ProtoHalfBlock {
+				t.Errorf("tmux client=%q: want halfblock, got %v", tc.clientTerm, got)
 			}
 		})
 	}
@@ -110,6 +130,7 @@ func TestDetect_KittyByEnvVar(t *testing.T) {
 		{KittyWindowID: "1"},
 		{Term: "xterm-kitty"},
 		{TermProgram: "ghostty"},
+		{TermProgram: "rex"},
 	}
 	for i, env := range cases {
 		if got := Detect(env, "auto"); got != ProtoKitty {
@@ -130,13 +151,9 @@ func TestDetect_Sixel(t *testing.T) {
 		// but it does support sixel — real pixels instead of the
 		// halfblock mosaic.
 		{TermProgram: "iTerm.app"},
-		// WezTerm answers the kitty capability probe (it does support
-		// kitty *graphics*) but has no U=1 placeholder support, so the
-		// placeholder codepoints render as literal glyphs. Routing it
-		// to kitty and letting the probe downgrade it was the old
-		// behavior; that downgrade path lands on halfblock, which is
-		// what motivates going straight to sixel here instead.
-		{TermProgram: "WezTerm"},
+		// WezTerm runs kitty with emulated placement, except under
+		// zellij, where emulation is off and sixel stays.
+		{TermProgram: "WezTerm", Zellij: "0"},
 	}
 	for _, env := range cases {
 		if got := Detect(env, "auto"); got != ProtoSixel {
@@ -181,5 +198,18 @@ func TestDetect_AutoUnknownConfigDefaultsToAuto(t *testing.T) {
 	}
 	if got := Detect(Env{Term: "xterm-kitty"}, "bogus"); got != ProtoKitty {
 		t.Errorf("unknown cfg should be auto, got %v", got)
+	}
+}
+
+// WezTerm speaks kitty graphics without unicode placeholders, so auto
+// picks kitty for it and ChooseKittyPlacement makes the placement
+// emulated.
+func TestDetect_WezTermIsKitty(t *testing.T) {
+	env := Env{TermProgram: "WezTerm", Term: "xterm-256color"}
+	if got := Detect(env, "auto"); got != ProtoKitty {
+		t.Errorf("want kitty, got %v", got)
+	}
+	if got := ChooseKittyPlacement(env, "auto"); got != KittyEmulated {
+		t.Errorf("placement: want emulated, got %v", got)
 	}
 }

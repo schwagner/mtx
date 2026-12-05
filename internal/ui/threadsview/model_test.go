@@ -349,48 +349,42 @@ func itoaU8(v uint8) string {
 func fmtRGBFg(r, g, b uint8) string { return "38;2;" + itoaU8(r) + ";" + itoaU8(g) + ";" + itoaU8(b) }
 func fmtRGBBg(r, g, b uint8) string { return "48;2;" + itoaU8(r) + ";" + itoaU8(g) + ";" + itoaU8(b) }
 
-// TestSelectedCardDimsWhenUnfocused asserts:
-//  1. Focused selected row uses Accent for the border foreground and
-//     SelectionTintColor(true) for the background.
-//  2. Unfocused selected row uses TextMuted for the border foreground
-//     and SelectionTintColor(false) for the background — i.e. the
-//     bright Accent goes away when the panel loses focus.
-func TestSelectedCardDimsWhenUnfocused(t *testing.T) {
+// TestSelectedCardUsesTheShadowFill: the selected card's fill is the
+// muted shadow whether or not the panel is focused. The bar is Accent
+// when focused and TextMuted when not.
+func TestSelectedCardUsesTheShadowFill(t *testing.T) {
 	styles.Apply("dark", config.Theme{})
 	t.Cleanup(func() { styles.Apply("dark", config.Theme{}) })
 
 	m := New(map[string]string{}, "USELF")
 	m.SetSummaries(sampleSummaries())
 
-	// Focused
-	m.SetFocused(true)
-	focusedOut := m.View(20, 60)
-
 	ar, ag, ab, _ := styles.Accent.RGBA()
 	wantAccent := fmtRGBFg(uint8(ar>>8), uint8(ag>>8), uint8(ab>>8))
-	if !strings.Contains(focusedOut, wantAccent) {
-		t.Fatalf("focused selected card missing Accent border fg %q", wantAccent)
-	}
-	fr, fg, fb, _ := styles.SelectionTintColor(true).RGBA()
-	wantFocusedTint := fmtRGBBg(uint8(fr>>8), uint8(fg>>8), uint8(fb>>8))
-	if !strings.Contains(focusedOut, wantFocusedTint) {
-		t.Fatalf("focused selected card missing focused tint bg %q", wantFocusedTint)
-	}
-
-	// Unfocused
-	m.SetFocused(false)
-	unfocusedOut := m.View(20, 60)
-
-	if strings.Contains(unfocusedOut, wantAccent) {
-		t.Fatal("unfocused selected card still contains Accent border fg; should dim to TextMuted")
-	}
 	mr, mg, mb, _ := styles.TextMuted.RGBA()
 	wantMuted := fmtRGBFg(uint8(mr>>8), uint8(mg>>8), uint8(mb>>8))
-	if !strings.Contains(unfocusedOut, wantMuted) {
-		t.Fatalf("unfocused selected card missing TextMuted border fg %q", wantMuted)
+	fr, fg, fb, _ := styles.SelectionTintColor(true).RGBA()
+	wantTint := fmtRGBBg(uint8(fr>>8), uint8(fg>>8), uint8(fb>>8))
+
+	m.SetFocused(true)
+	focusedOut := m.View(20, 60)
+	if !strings.Contains(focusedOut, wantAccent) {
+		t.Fatalf("focused card missing Accent bar %s", wantAccent)
 	}
-	if strings.Contains(unfocusedOut, wantFocusedTint) {
-		t.Fatal("unfocused selected card still contains focused tint bg; should use unfocused tint")
+	if !strings.Contains(focusedOut, wantTint) {
+		t.Fatalf("focused card missing shadow tint %s", wantTint)
+	}
+
+	m.SetFocused(false)
+	unfocusedOut := m.View(20, 60)
+	if strings.Contains(unfocusedOut, wantAccent) {
+		t.Fatal("unfocused card still uses the Accent bar")
+	}
+	if !strings.Contains(unfocusedOut, wantMuted) {
+		t.Fatalf("unfocused card missing TextMuted bar %s", wantMuted)
+	}
+	if !strings.Contains(unfocusedOut, wantTint) {
+		t.Fatalf("unfocused card missing shadow tint %s", wantTint)
 	}
 }
 
@@ -548,7 +542,7 @@ func TestClickAt_AccountsForYOffset(t *testing.T) {
 	// yOffset = end - height = 11 - 5 = 6. Within the viewport,
 	// card 2's first row is at viewport row 8 - 6 = 2.
 	if !m.ClickAt(2) {
-		t.Fatalf("ClickAt(2) on card 2 (with yOffset=%d) returned false; want true", m.yOffset)
+		t.Fatalf("ClickAt(2) on card 2 (with yOffset=%d) returned false; want true", m.rows.Offset())
 	}
 	if got := m.SelectedIndex(); got != 2 {
 		t.Errorf("ClickAt(2) with yOffset set: SelectedIndex = %d, want 2", got)
@@ -564,7 +558,7 @@ func TestClickAt_AccountsForYOffset(t *testing.T) {
 	//   6 % 4 = 2 (< cardContentLines=3) → card row
 	//   idx = 6 / 4 = 1 → card 1, row 2 (footer)
 	if !m.ClickAt(0) {
-		t.Fatalf("ClickAt(0) at yOffset=%d returned false; want true (card 1 footer)", m.yOffset)
+		t.Fatalf("ClickAt(0) at yOffset=%d returned false; want true (card 1 footer)", m.rows.Offset())
 	}
 	if got := m.SelectedIndex(); got != 1 {
 		t.Errorf("ClickAt(0) at yOffset=6 should select card 1; got %d", got)

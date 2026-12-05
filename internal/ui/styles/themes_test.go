@@ -1,16 +1,18 @@
 package styles
 
 import (
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/schwagner/mtx/internal/config"
+	"github.com/schwagner/mtx/internal/core"
 )
 
 func TestLoadCustomThemes(t *testing.T) {
@@ -56,7 +58,7 @@ border = "#555555"
 	}
 
 	// Verify it can be applied
-	Apply("my custom", config.Theme{})
+	Apply("my custom", core.Theme{})
 	if !colorEqual(Primary, lipgloss.Color("#AABBCC")) {
 		t.Errorf("expected custom primary #AABBCC")
 	}
@@ -66,7 +68,7 @@ border = "#555555"
 		Name   string
 		Colors ThemeColors
 	}{}
-	Apply("dark", config.Theme{})
+	Apply("dark", core.Theme{})
 }
 
 func TestLoadCustomThemesMissingDir(t *testing.T) {
@@ -119,7 +121,7 @@ func TestNewThemesHaveRequiredColors(t *testing.T) {
 		"material palenight",
 	}
 	for _, key := range newThemes {
-		c := lookupTheme(key)
+		_, c := resolveTheme(key)
 		if c.Primary == "" || c.Accent == "" || c.Warning == "" || c.Error == "" ||
 			c.Background == "" || c.Surface == "" || c.SurfaceDark == "" ||
 			c.Text == "" || c.TextMuted == "" || c.Border == "" {
@@ -138,7 +140,7 @@ func TestLightThemesHaveDarkSidebars(t *testing.T) {
 		"atom one light",
 	}
 	for _, key := range lightThemes {
-		c := lookupTheme(key)
+		_, c := resolveTheme(key)
 		if c.SidebarBackground == "" {
 			t.Errorf("light theme %q must set SidebarBackground", key)
 		}
@@ -165,7 +167,7 @@ func TestANSIDarkThemeRegistered(t *testing.T) {
 		t.Errorf("expected \"ANSI Dark\" in ThemeNames, got %v", names)
 	}
 
-	c := lookupTheme("ANSI Dark")
+	_, c := resolveTheme("ANSI Dark")
 	required := map[string]string{
 		"Primary":     c.Primary,
 		"Accent":      c.Accent,
@@ -206,7 +208,7 @@ func TestANSILightThemeRegistered(t *testing.T) {
 		t.Errorf("expected \"ANSI Light\" in ThemeNames, got %v", names)
 	}
 
-	c := lookupTheme("ANSI Light")
+	_, c := resolveTheme("ANSI Light")
 	required := map[string]string{
 		"Primary":     c.Primary,
 		"Accent":      c.Accent,
@@ -235,21 +237,21 @@ func TestANSILightThemeRegistered(t *testing.T) {
 // TestANSIThemeLookupViaDisplayName regression-pins the realistic
 // theme-switcher path: when the user picks "ANSI Dark" via Ctrl+y,
 // the display name is saved verbatim to config.toml. On the next
-// render, lookupTheme must resolve "ANSI Dark" to the ansi-dark
+// render, resolveTheme must resolve "ANSI Dark" to the ansi-dark
 // theme — not fall through to the default "dark" theme.
 //
 // The key in builtinThemes must therefore lowercase-match "ANSI Dark"
 // after strings.ToLower, i.e. it must use a space separator like every
 // other multi-word built-in theme ("tokyo night", "gruvbox dark", etc).
 func TestANSIThemeLookupViaDisplayName(t *testing.T) {
-	dark := lookupTheme("ANSI Dark")
+	_, dark := resolveTheme("ANSI Dark")
 	if dark.Background != "0" {
-		t.Errorf("lookupTheme(\"ANSI Dark\").Background = %q, want \"0\" — likely fell through to default \"dark\" theme", dark.Background)
+		t.Errorf("resolveTheme(\"ANSI Dark\").Background = %q, want \"0\" — likely fell through to default \"dark\" theme", dark.Background)
 	}
 
-	light := lookupTheme("ANSI Light")
+	_, light := resolveTheme("ANSI Light")
 	if light.Background != "15" {
-		t.Errorf("lookupTheme(\"ANSI Light\").Background = %q, want \"15\" — likely fell through to default \"dark\" theme", light.Background)
+		t.Errorf("resolveTheme(\"ANSI Light\").Background = %q, want \"15\" — likely fell through to default \"dark\" theme", light.Background)
 	}
 }
 
@@ -273,8 +275,8 @@ func TestANSIThemesSelectionTintPaletteInherited(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.theme, func(t *testing.T) {
-			Apply(tc.theme, config.Theme{})
-			t.Cleanup(func() { Apply("dark", config.Theme{}) })
+			Apply(tc.theme, core.Theme{})
+			t.Cleanup(func() { Apply("dark", core.Theme{}) })
 
 			focused := SelectionTintColor(true)
 			if _, ok := focused.(ansi.BasicColor); !ok {
@@ -383,7 +385,7 @@ func TestDarkEditorThemesRegistered(t *testing.T) {
 
 func TestDarkEditorThemesHaveRequiredColors(t *testing.T) {
 	for _, name := range darkEditorThemes {
-		c := lookupTheme(strings.ToLower(name))
+		_, c := resolveTheme(strings.ToLower(name))
 		if c.Primary == "" || c.Accent == "" || c.Warning == "" || c.Error == "" ||
 			c.Background == "" || c.Surface == "" || c.SurfaceDark == "" ||
 			c.Text == "" || c.TextMuted == "" || c.Border == "" {
@@ -411,7 +413,7 @@ func TestLightEditorThemesRegistered(t *testing.T) {
 
 func TestLightEditorThemesHaveRequiredColors(t *testing.T) {
 	for _, name := range lightEditorThemes {
-		c := lookupTheme(strings.ToLower(name))
+		_, c := resolveTheme(strings.ToLower(name))
 		if c.Primary == "" || c.Accent == "" || c.Warning == "" || c.Error == "" ||
 			c.Background == "" || c.Surface == "" || c.SurfaceDark == "" ||
 			c.Text == "" || c.TextMuted == "" || c.Border == "" {
@@ -422,7 +424,7 @@ func TestLightEditorThemesHaveRequiredColors(t *testing.T) {
 
 func TestLightEditorThemesHaveDarkSidebars(t *testing.T) {
 	for _, name := range lightEditorThemes {
-		c := lookupTheme(strings.ToLower(name))
+		_, c := resolveTheme(strings.ToLower(name))
 		if c.SidebarBackground == "" {
 			t.Errorf("light theme %q must set SidebarBackground", name)
 		}
@@ -450,7 +452,7 @@ func TestSlackBrandedThemesRegistered(t *testing.T) {
 
 func TestSlackBrandedThemesHaveRequiredColors(t *testing.T) {
 	for _, name := range slackBrandedThemes {
-		c := lookupTheme(strings.ToLower(name))
+		_, c := resolveTheme(strings.ToLower(name))
 		if c.Primary == "" || c.Accent == "" || c.Warning == "" || c.Error == "" ||
 			c.Background == "" || c.Surface == "" || c.SurfaceDark == "" ||
 			c.Text == "" || c.TextMuted == "" || c.Border == "" {
@@ -463,5 +465,42 @@ func TestBuiltinThemeCount(t *testing.T) {
 	const want = 59
 	if got := len(builtinThemes); got != want {
 		t.Errorf("builtinThemes count = %d, want %d (update docs in README.md and wiki/Features.md if this changed intentionally)", got, want)
+	}
+}
+
+// ParseCustomThemes runs off the UI goroutine, so it must leave the
+// registry alone; RegisterCustomThemes then replaces a theme of the same
+// name, which is what a reload relies on.
+func TestParseCustomThemesRegistersNothing(t *testing.T) {
+	saved := maps.Clone(customThemes)
+	t.Cleanup(func() {
+		customThemes = saved
+		Apply("dark", core.Theme{})
+	})
+	dir := t.TempDir()
+	write := func(bg string) {
+		t.Helper()
+		body := "name = \"Parsed\"\n[colors]\nbackground = \"" + bg + "\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "parsed.toml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("#101010")
+	themes := ParseCustomThemes(os.DirFS(dir))
+	if len(themes) != 1 || themes[0].Name != "Parsed" || themes[0].Colors.Background != "#101010" {
+		t.Fatalf("ParseCustomThemes = %+v, want one theme Parsed with background #101010", themes)
+	}
+	if themes[0].Colors.Primary == "" {
+		t.Error("a missing color is not filled from the dark theme")
+	}
+	if slices.Contains(ThemeNames(), "Parsed") {
+		t.Fatal("ParseCustomThemes registered the theme")
+	}
+	RegisterCustomThemes(themes)
+	write("#202020")
+	RegisterCustomThemes(ParseCustomThemes(os.DirFS(dir)))
+	Apply("parsed", core.Theme{})
+	if !colorEqual(Background, lipgloss.Color("#202020")) {
+		t.Errorf("after a second register: Background = %v, want #202020", Background)
 	}
 }

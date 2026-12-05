@@ -2,10 +2,12 @@ package ui
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/schwagner/mtx/internal/core"
 	"github.com/schwagner/mtx/internal/ids"
@@ -69,6 +71,26 @@ func TestOpenLink_ForeignWorkspace_OpensBrowser(t *testing.T) {
 	}
 }
 
+func TestOpenLink_ConfiguredPermalinkDomainAlias_NavigatesInApp(t *testing.T) {
+	app, opened := linkTestApp(t)
+	app.Update(WorkspaceReadyMsg{TeamID: "T1", PermalinkDomains: []string{"legacy"}})
+
+	_, cmd := app.Update(OpenLinkMsg{URL: "https://legacy.slack.com/archives/C054JFCBN69/p1779284733270139"})
+	msgs := drainCmd(cmd)
+	if len(msgs) != 1 {
+		t.Fatalf("got %#v, want one ChannelSelectedMsg", msgs)
+	}
+	if _, ok := msgs[0].(ChannelSelectedMsg); !ok {
+		t.Fatalf("got %#v, want ChannelSelectedMsg", msgs[0])
+	}
+	if *opened != "" {
+		t.Errorf("browser opened %q", *opened)
+	}
+	if !app.linkOpensInApp("https://legacy.slack.com/archives/C054JFCBN69/p1779284733270139") {
+		t.Error("link picker would not mark alias link as in-app")
+	}
+}
+
 func TestOpenLink_UnknownChannel_OpensBrowser(t *testing.T) {
 	app, opened := linkTestApp(t)
 	url := "https://myteam.slack.com/archives/CUNKNOWN1/p1779284733270139"
@@ -96,7 +118,7 @@ func TestOpenLink_OtherChannel_DispatchesChannelSelected(t *testing.T) {
 	if sel.ID != "C054JFCBN69" || sel.Name != "general" || sel.Type != "channel" {
 		t.Errorf("ChannelSelectedMsg = %+v", sel)
 	}
-	if app.pendingLinkNav == nil || app.pendingLinkNav.messageTS != "1779284733.270139" {
+	if app.pendingLinkNav == nil || string(app.pendingLinkNav.MessageTS) != "1779284733.270139" {
 		t.Errorf("pendingLinkNav = %+v", app.pendingLinkNav)
 	}
 	if *opened != "" {
@@ -105,7 +127,7 @@ func TestOpenLink_OtherChannel_DispatchesChannelSelected(t *testing.T) {
 }
 
 func TestOpenLink_ActiveChannel_SelectsMessage(t *testing.T) {
-	app, _ := linkTestApp(t)
+	app, opened := linkTestApp(t)
 	app.activeChannelID = "C054JFCBN69"
 	app.messagepane.SetMessages([]messages.MessageItem{
 		{TS: "1779284733.270139", Text: "target"},
@@ -119,6 +141,9 @@ func TestOpenLink_ActiveChannel_SelectsMessage(t *testing.T) {
 	}
 	if app.pendingLinkNav != nil {
 		t.Errorf("pendingLinkNav not cleared: %+v", app.pendingLinkNav)
+	}
+	if *opened != "" {
+		t.Errorf("browser should not open for an in-app navigation, got %q", *opened)
 	}
 }
 
@@ -350,7 +375,7 @@ func TestOpenLink_ActiveChannel_RevealsSource(t *testing.T) {
 		app.threadVisible = true
 		if fromThreads {
 			app.view = ViewThreads
-			app.sidebar.SetThreadsActive(true)
+			app.sidebar.SetThreadsActive()
 		}
 		app.messagepane.SetMessages([]messages.MessageItem{{TS: "1779284733.270139", Text: "source"}})
 		app.Update(OpenLinkMsg{URL: "https://myteam.slack.com/archives/C054JFCBN69/p1779284733270139"})
@@ -360,13 +385,29 @@ func TestOpenLink_ActiveChannel_RevealsSource(t *testing.T) {
 	}
 }
 
+func TestOpenLink_ActiveChannel_FromActivity_UnmarksActivity(t *testing.T) {
+	app, _ := linkTestApp(t)
+	app.activeChannelID = "C054JFCBN69"
+	app.view = ViewActivity
+	app.sidebar.SetActivityActive()
+	app.messagepane.SetMessages([]messages.MessageItem{{TS: "1779284733.270139", Text: "source"}})
+
+	app.Update(OpenLinkMsg{URL: "https://myteam.slack.com/archives/C054JFCBN69/p1779284733270139"})
+
+	for _, line := range strings.Split(ansi.Strip(app.sidebar.View(20, 30)), "\n") {
+		if strings.Contains(line, "Activity") && strings.Contains(line, "▌") {
+			t.Fatalf("Activity row still marked after jumping back to the channel: %q", line)
+		}
+	}
+}
+
 func TestMessagesLoaded_CompletesPendingNav(t *testing.T) {
 	app, _ := linkTestApp(t)
 	app.activeChannelID = "C054JFCBN69"
-	app.pendingLinkNav = &pendingLinkNav{
-		channelID: "C054JFCBN69",
-		messageTS: "1779284733.270139",
-	}
+	app.pendingLinkNav = &pendingLinkNav{Location: Location{
+		ChannelID: ids.ChannelID("C054JFCBN69"),
+		MessageTS: ids.MessageTS("1779284733.270139"),
+	}}
 	_, cmd := app.Update(MessagesLoadedMsg{
 		ChannelID: "C054JFCBN69",
 		Messages: []messages.MessageItem{
@@ -425,7 +466,10 @@ func TestOpenLink_OtherChannel_FreshCacheMissingTS_FetchesAround(t *testing.T) {
 
 func TestChannelSelected_DifferentChannel_DropsPendingNav(t *testing.T) {
 	app, _ := linkTestApp(t)
-	app.pendingLinkNav = &pendingLinkNav{channelID: "C054JFCBN69", messageTS: "1.0"}
+	app.pendingLinkNav = &pendingLinkNav{Location: Location{
+		ChannelID: ids.ChannelID("C054JFCBN69"),
+		MessageTS: ids.MessageTS("1.0"),
+	}}
 	_, cmd := app.Update(ChannelSelectedMsg{ID: "COTHER", Name: "other", Type: "channel"})
 	drainCmd(cmd)
 	if app.pendingLinkNav != nil {
@@ -519,7 +563,10 @@ func TestCompletePendingNav_OffBufferTriggersFetchAround(t *testing.T) {
 		return nil
 	})
 	app.activeChannelID = "C054JFCBN69"
-	app.pendingLinkNav = &pendingLinkNav{channelID: "C054JFCBN69", messageTS: "1700000001.000000"}
+	app.pendingLinkNav = &pendingLinkNav{Location: Location{
+		ChannelID: ids.ChannelID("C054JFCBN69"),
+		MessageTS: ids.MessageTS("1700000001.000000"),
+	}}
 
 	_, cmd := app.Update(MessagesLoadedMsg{ChannelID: "C054JFCBN69", Messages: []messages.MessageItem{{TS: "1700000099.000000"}}})
 	drainCmd(cmd)

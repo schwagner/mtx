@@ -4,17 +4,18 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/muesli/reflow/truncate"
 
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
 	"github.com/schwagner/mtx/internal/core"
 	slkemoji "github.com/schwagner/mtx/internal/emoji"
 	imgpkg "github.com/schwagner/mtx/internal/image"
-	"github.com/schwagner/mtx/internal/text"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/overlay"
-	"github.com/schwagner/mtx/internal/ui/styles"
 )
 
 // ReactionResult is returned when the user selects an emoji.
@@ -26,7 +27,7 @@ type ReactionResult struct {
 // Model is the reaction picker overlay.
 type Model struct {
 	allEmoji          []core.EmojiEntry
-	frecent           []core.EmojiEntry
+	frecency          slkemoji.Frecency
 	filtered          []core.EmojiEntry
 	query             string
 	selected          int
@@ -40,7 +41,7 @@ type Model struct {
 // EmojiContext bundles the emoji-image rendering dependencies for the
 // reaction picker. Set once at startup; updated again when the
 // CustomEmojisLoadedMsg arrives via SetEmojiCustoms. Mirrors
-// messages.EmojiContext / thread.EmojiContext.
+// messages.EmojiContext, which both content panes share.
 type EmojiContext struct {
 	PlaceCtx slkemoji.PlaceContext
 	Cells    int               // 1 or 2; 0 falls back to 2
@@ -72,6 +73,11 @@ func (m *Model) HandleEmojiImageReady(url string) {
 	// no-op; picker re-evaluates Place on every View().
 	_ = url
 }
+
+var _ interface {
+	chrome.Dialog
+	chrome.Clickable
+} = (*Model)(nil)
 
 // New creates a new reaction picker with the full emoji list.
 func New() *Model {
@@ -113,7 +119,7 @@ func (m *Model) SetCustomEmoji(customs map[string]string) {
 		})
 	}
 	// Re-run the active filter so visible results reflect the new list.
-	if m.visible && m.query != "" {
+	if m.visible {
 		m.filter()
 	}
 }
@@ -124,9 +130,8 @@ func (m *Model) Open(channelID, messageTS string, existingReactions []string) {
 	m.messageTS = messageTS
 	m.existingReactions = existingReactions
 	m.query = ""
-	m.selected = 0
-	m.filtered = nil
 	m.visible = true
+	m.filter()
 }
 
 // Close hides the picker and resets state.
@@ -142,9 +147,18 @@ func (m *Model) IsVisible() bool {
 	return m.visible
 }
 
-// SetFrecentEmoji sets the frequently/recently used emoji list.
+// SetFrecentEmoji sets the user's frequently/recently used emoji, most
+// frecent first. They lead the list, both with no query and among the
+// matches for one; only their names are read.
 func (m *Model) SetFrecentEmoji(entries []core.EmojiEntry) {
-	m.frecent = entries
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name
+	}
+	m.frecency = slkemoji.NewFrecency(names)
+	if m.visible {
+		m.filter()
+	}
 }
 
 // ChannelID returns the target channel.
@@ -157,9 +171,8 @@ func (m *Model) MessageTS() string {
 	return m.messageTS
 }
 
-// listTopOffset is the box-local row of the first list row: top border
-// (1) + top padding (1) + title (1) + input (1) + blank separator (1).
-const listTopOffset = 5
+// listTopOffset is the box-local row of the first list row.
+func listTopOffset() int { return chrome.BodyTop(messages.ChromeStyles(), true) }
 
 // maxVisibleRows is the height of the results scroll window.
 const maxVisibleRows = 10
@@ -176,34 +189,11 @@ func boxWidth(termWidth int) int {
 	return w
 }
 
-// visibleWindow returns the [start, end) slice of the displayed list
-// currently shown, using the same scroll math as the renderer.
-func (m *Model) visibleWindow() (int, int) {
-	total := len(m.displayedList())
-	maxVisible := maxVisibleRows
-	if maxVisible > total {
-		maxVisible = total
-	}
-	start := 0
-	if m.selected >= maxVisible {
-		start = m.selected - maxVisible + 1
-	}
-	end := start + maxVisible
-	if end > total {
-		end = total
-		start = end - maxVisible
-		if start < 0 {
-			start = 0
-		}
-	}
-	return start, end
-}
-
 // BoxSize returns the rendered modal box's outer dimensions. termHeight is
 // accepted for interface symmetry; this modal's height depends only on its
 // row count.
 func (m *Model) BoxSize(termWidth, termHeight int) (int, int) {
-	start, end := m.visibleWindow()
+	start, end := chrome.Window(m.selected, len(m.displayedList()), maxVisibleRows)
 	nRows := end - start
 	if nRows < 1 {
 		nRows = 1
@@ -214,11 +204,11 @@ func (m *Model) BoxSize(termWidth, termHeight int) (int, int) {
 // ClickRow moves the selection to the list row at box-local localY and
 // returns true when the click lands on a visible row.
 func (m *Model) ClickRow(termWidth, termHeight, localY int) bool {
-	row := localY - listTopOffset
+	row := localY - listTopOffset()
 	if row < 0 {
 		return false
 	}
-	start, end := m.visibleWindow()
+	start, end := chrome.Window(m.selected, len(m.displayedList()), maxVisibleRows)
 	if row >= end-start {
 		return false
 	}
@@ -226,37 +216,24 @@ func (m *Model) ClickRow(termWidth, termHeight, localY int) bool {
 	return true
 }
 
-// displayedList returns the list currently shown (frecent or filtered).
+// displayedList returns the list currently shown.
 func (m *Model) displayedList() []core.EmojiEntry {
-	if m.query == "" {
-		return m.frecent
-	}
 	return m.filtered
 }
 
+// maxResults caps the list, with or without a query.
+const maxResults = 50
+
+// filter lists the emoji matching the query (every emoji when it is
+// empty), the user's frecent ones first: see slkemoji.Match.
 func (m *Model) filter() {
-	if m.query == "" {
-		m.filtered = nil
-		m.selected = 0
-		return
-	}
-
-	q := text.Fold(m.query)
-	m.filtered = m.filtered[:0]
-
-	var substringMatches []core.EmojiEntry
-	for _, e := range m.allEmoji {
-		name := text.Fold(e.Name)
-		if strings.HasPrefix(name, q) {
-			m.filtered = append(m.filtered, e)
-		} else if strings.Contains(name, q) {
-			substringMatches = append(substringMatches, e)
-		}
-		if len(m.filtered)+len(substringMatches) >= 50 {
-			break
-		}
-	}
-	m.filtered = append(m.filtered, substringMatches...)
+	m.filtered = slkemoji.Match(m.allEmoji, func(e core.EmojiEntry) string { return e.Name }, m.query,
+		slkemoji.MatchOptions{
+			Substring: true,
+			Limit:     maxResults,
+			Frecency:  m.frecency,
+			Customs:   m.emojiCtx.Customs,
+		})
 	m.selected = 0
 }
 
@@ -294,13 +271,13 @@ func (m *Model) HandleKey(keyStr string) *ReactionResult {
 			Remove: m.isExistingReaction(name),
 		}
 
-	case "up":
+	case "up", "ctrl+p":
 		if m.selected > 0 {
 			m.selected--
 		}
 		return nil
 
-	case "down":
+	case "down", "ctrl+n":
 		list := m.displayedList()
 		if m.selected < len(list)-1 {
 			m.selected++
@@ -309,13 +286,14 @@ func (m *Model) HandleKey(keyStr string) *ReactionResult {
 
 	case "backspace":
 		if len(m.query) > 0 {
-			m.query = m.query[:len(m.query)-1]
+			_, n := utf8.DecodeLastRuneInString(m.query)
+			m.query = m.query[:len(m.query)-n]
 			m.filter()
 		}
 		return nil
 
 	default:
-		if len(keyStr) == 1 && keyStr[0] >= 32 && keyStr[0] <= 126 {
+		if r := []rune(keyStr); len(r) == 1 && unicode.IsPrint(r[0]) {
 			m.query += keyStr
 			m.filter()
 		}
@@ -354,74 +332,14 @@ func (m *Model) renderBox(termWidth int) string {
 	if !m.visible {
 		return ""
 	}
-
+	s := messages.ChromeStyles()
 	overlayWidth := boxWidth(termWidth)
 	innerWidth := overlayWidth - 4 // border + padding
 
-	// All inner spans share the modal bg so the dimmed app behind the
-	// overlay doesn't bleed through where individual styled fragments end.
-	bg := styles.Background
-
-	// Title
-	title := lipgloss.NewStyle().
-		Background(bg).
-		Foreground(styles.Primary).
-		Bold(true).
-		Render("Add Reaction")
-
-	// Query input with blue left border
-	var inputText string
-	if m.query == "" {
-		placeholder := lipgloss.NewStyle().Background(bg).Foreground(styles.TextMuted).Render("Type to filter...")
-		inputText = "█ " + placeholder
-	} else {
-		inputText = m.query + "█"
-	}
-	input := lipgloss.NewStyle().
-		BorderStyle(lipgloss.Border{Left: "▌"}).
-		BorderLeft(true).
-		BorderForeground(styles.Primary).
-		BorderBackground(bg).
-		PaddingLeft(1).
-		Background(bg).
-		Foreground(styles.TextPrimary).
-		Render(inputText)
-
-	// Results (max 10). Scroll window shared with ClickRow hit-testing.
 	list := m.displayedList()
-	total := len(list)
-	start, end := m.visibleWindow()
-	maxVisible := end - start
-
-	// Scrollbar gutter on the right when the list overflows. Same pattern
-	// as channelfinder/themeswitcher/workspacefinder.
-	showScrollbar := total > maxVisible
-	rowWidth := innerWidth - 1
-	if !showScrollbar {
-		rowWidth = innerWidth
-	}
-
-	var thumbStart, thumbEnd int
-	if showScrollbar {
-		thumbHeight := maxVisible * maxVisible / total
-		if thumbHeight < 1 {
-			thumbHeight = 1
-		}
-		denom := total - maxVisible
-		if denom < 1 {
-			denom = 1
-		}
-		thumbStart = start * (maxVisible - thumbHeight) / denom
-		if thumbStart < 0 {
-			thumbStart = 0
-		}
-		if thumbStart > maxVisible-thumbHeight {
-			thumbStart = maxVisible - thumbHeight
-		}
-		thumbEnd = thumbStart + thumbHeight
-	}
-	thumbStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.Primary)
-	trackStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.Border)
+	start, end := chrome.Window(m.selected, len(m.displayedList()), maxVisibleRows)
+	win := chrome.List{Start: start, End: end, Total: len(list)}
+	width := win.ContentWidth(innerWidth)
 
 	// Image-aware emoji-as-image path: active only when the
 	// process-global ImageMode is on AND a fetcher has been installed
@@ -442,7 +360,7 @@ func (m *Model) renderBox(termWidth int) string {
 	// reference a given emoji this session.
 	var pendingFlushes []func(io.Writer) error
 
-	var resultRows []string
+	rows := make([]string, 0, end-start)
 	for i := start; i < end; i++ {
 		entry := list[i]
 		// Display Unicode emoji when the resolved form is composition-
@@ -477,66 +395,27 @@ func (m *Model) renderBox(termWidth int) string {
 			line += " ✓"
 		}
 
-		if lipgloss.Width(line) > rowWidth {
-			line = truncate.StringWithTail(line, uint(rowWidth), "…")
+		// Truncated one column wider than the row and clipped by
+		// MaxWidth: preserved as found (Phase 4 spec §8.1).
+		if lipgloss.Width(line) > width+1 {
+			line = truncate.StringWithTail(line, uint(width+1), "…")
 		}
-
-		var row string
+		style := s.Row
 		if i == m.selected {
-			indicator := lipgloss.NewStyle().Background(bg).Foreground(styles.Accent).Render("▌")
-			label := lipgloss.NewStyle().
-				Background(bg).
-				Foreground(styles.Primary).
-				Bold(true).
-				Width(rowWidth - 1).
-				MaxWidth(rowWidth - 1).
-				Render(line)
-			row = indicator + label
-		} else {
-			label := lipgloss.NewStyle().
-				Background(bg).
-				Foreground(styles.TextPrimary).
-				Width(rowWidth - 1).
-				MaxWidth(rowWidth - 1).
-				Render(line)
-			row = " " + label
+			style = s.RowSelected
 		}
-
-		if showScrollbar {
-			rel := i - start
-			if rel >= thumbStart && rel < thumbEnd {
-				row += thumbStyle.Render("\u2588")
-			} else {
-				row += trackStyle.Render("\u2502")
-			}
-		}
-		resultRows = append(resultRows, row)
+		rows = append(rows, style.Width(width).MaxWidth(width).Render(line))
 	}
 
-	if len(list) == 0 && m.query != "" {
-		noResults := lipgloss.NewStyle().
-			Background(bg).
-			Foreground(styles.TextMuted).
-			Italic(true).
-			Render("No matching emoji")
-		resultRows = append(resultRows, noResults)
+	f := chrome.Frame{
+		Title: "Add Reaction",
+		Input: chrome.FilterInput(s, m.query, "Type to filter..."),
+		Body:  win.Rows(s, m.selected, rows),
 	}
-
-	// Compose content
-	content := title + "\n" + input + "\n\n" + strings.Join(resultRows, "\n")
-
-	// Re-paint modal bg+fg after every ANSI reset (see channelfinder).
-	content = messages.ReapplyBgAfterResets(content, messages.BgANSI()+messages.FgANSI())
-
-	// Wrap in bordered box
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(styles.Primary).
-		BorderBackground(bg).
-		Background(bg).
-		Padding(1, 1).
-		Width(overlayWidth).
-		Render(content)
+	if m.query != "" {
+		f.Empty = "No matching emoji"
+	}
+	box := f.Render(s, overlayWidth)
 
 	// Fire any kitty image upload callbacks the per-row Place calls
 	// produced. Most are no-ops (the messages pane already triggered

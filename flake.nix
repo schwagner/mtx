@@ -32,7 +32,7 @@
           inherit version tags;
           src = ./.;
           subPackages = [ "cmd/mtx" ];
-          vendorHash = "sha256-zGJjqSwxmDVVxi1+F/vRJ8yXLTAaXR1v24bt9cysnmA=";
+          vendorHash = "sha256-woKRNzPu9R+G77+KAjXoOlZKl+EAZzZgG47eUjq+A8M=";
 
           # golang.design/x/clipboard compiles a cgo shim that #includes
           # X11/Xlib.h, so the headers are needed to build at all on Linux.

@@ -1,17 +1,19 @@
 package emojipicker
 
 import (
-	"fmt"
 	"io"
 	"strings"
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
 	"github.com/schwagner/mtx/internal/emoji"
 	imgpkg "github.com/schwagner/mtx/internal/image"
-	"github.com/schwagner/mtx/internal/text"
+	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
+
+var _ chrome.Dialog = (*Model)(nil)
 
 // MaxVisible caps how many emoji rows are shown in the picker.
 // Independent of mentionpicker.MaxVisible.
@@ -24,15 +26,15 @@ type Model struct {
 	selected int
 	visible  bool
 	emojiCtx EmojiContext
+	frecency emoji.Frecency
 }
 
 // EmojiContext bundles the emoji-image rendering dependencies for
 // the compose autocomplete dropdown. Mirrors the picker's version
-// in shape and purpose. The Customs field is unused here because the
-// entries the dropdown searches already include workspace customs
-// (see emoji.BuildEntries); it's kept for shape parity with the
-// other emoji-context types so all callers use the same setter
-// signature.
+// in shape and purpose. Customs resolves custom emoji URLs at View()
+// time and tells a custom emoji from a standard one of the same name
+// when ranking by frecency (the entries the dropdown searches already
+// include workspace customs; see emoji.BuildEntries).
 type EmojiContext struct {
 	PlaceCtx emoji.PlaceContext
 	Cells    int
@@ -117,6 +119,16 @@ func (m *Model) MoveDown() {
 	}
 }
 
+// SelectRow highlights the filtered row at index, returning false for
+// an index outside the list. Mouse clicks use it before inserting.
+func (m *Model) SelectRow(row int) bool {
+	if row < 0 || row >= len(m.filtered) {
+		return false
+	}
+	m.selected = row
+	return true
+}
+
 // SelectedEntry returns the currently highlighted entry. ok=false if the
 // filtered list is empty.
 func (m *Model) SelectedEntry() (emoji.EmojiEntry, bool) {
@@ -129,21 +141,23 @@ func (m *Model) SelectedEntry() (emoji.EmojiEntry, bool) {
 	return m.filtered[m.selected], true
 }
 
-// filter walks entries in input order and keeps the first MaxVisible
-// matches. Callers must pass alphabetically-sorted entries
-// (emoji.BuildEntries already does); the picker preserves that order.
-func (m *Model) filter() {
-	q := text.Fold(m.query)
-	var results []emoji.EmojiEntry
-	for _, e := range m.entries {
-		if q == "" || strings.HasPrefix(text.Fold(e.Name), q) {
-			results = append(results, e)
-			if len(results) >= MaxVisible {
-				break
-			}
-		}
+// SetFrecency sets the user's frequently/recently used emoji, which
+// lead the matches for a query. If the picker is visible, the filtered
+// list is recomputed.
+func (m *Model) SetFrecency(f emoji.Frecency) {
+	m.frecency = f
+	if m.visible {
+		m.filter()
 	}
-	m.filtered = results
+}
+
+// filter keeps the first MaxVisible entries whose name starts with the
+// query, the user's frecent ones first (see emoji.Match). Callers must
+// pass alphabetically-sorted entries (emoji.BuildEntries already does);
+// the rest keep that order.
+func (m *Model) filter() {
+	m.filtered = emoji.Match(m.entries, func(e emoji.EmojiEntry) string { return e.Name }, m.query,
+		emoji.MatchOptions{Limit: MaxVisible, Frecency: m.frecency, Customs: m.emojiCtx.Customs})
 	if m.selected >= len(m.filtered) {
 		m.selected = 0
 		if len(m.filtered) > 0 {
@@ -158,6 +172,7 @@ func (m Model) View(width int) string {
 	if !m.visible || len(m.filtered) == 0 {
 		return ""
 	}
+	s := messages.ChromeStyles()
 
 	// Compute the widest display preview so name columns line up.
 	previewWidth := 1
@@ -172,7 +187,7 @@ func (m Model) View(width int) string {
 	// process-global ImageMode is on AND a fetcher has been installed
 	// via SetEmojiContext. Otherwise the legacy `e.Display` branch
 	// renders (byte-identical to pre-Phase-9).
-	imageOK := emoji.ImageModeActive() && m.emojiCtx.PlaceCtx.Fetcher != nil
+	imageOK := (emoji.ImageModeActive() || emoji.SixelInlineActive()) && m.emojiCtx.PlaceCtx.Fetcher != nil
 	cells := m.emojiCtx.Cells
 	if cells <= 0 {
 		cells = 2
@@ -187,10 +202,8 @@ func (m Model) View(width int) string {
 
 	var rows []string
 	for i, e := range m.filtered {
-		indicator := "  "
 		nameStyle := lipgloss.NewStyle().Foreground(styles.TextPrimary)
 		if i == m.selected {
-			indicator = lipgloss.NewStyle().Foreground(styles.Accent).Render("▌ ")
 			nameStyle = nameStyle.Bold(true)
 		}
 
@@ -215,17 +228,11 @@ func (m Model) View(width int) string {
 			pad = 0
 		}
 		preview = preview + strings.Repeat(" ", pad)
-		row := fmt.Sprintf("%s%s  %s", indicator, preview, nameStyle.Render(":"+e.Name+":"))
+		row := chrome.PopupMarker(s, i == m.selected) + preview + "  " + nameStyle.Render(":"+e.Name+":")
 		rows = append(rows, row)
 	}
 
-	content := strings.Join(rows, "\n")
-	box := lipgloss.NewStyle().
-		BorderStyle(lipgloss.RoundedBorder()).
-		BorderForeground(styles.Primary).
-		Background(styles.SurfaceDark).
-		Width(width - 2).
-		Render(content)
+	box := chrome.Popup(s, rows, width)
 
 	// Fire any kitty image upload callbacks the per-row Place calls
 	// produced. Done here (inside View) so the autocomplete dropdown

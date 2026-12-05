@@ -8,6 +8,9 @@ TAGS=sqlite_fts5,goolm
 build:
 	go build -tags $(TAGS) -ldflags="-s -w" -trimpath -o $(BUILD_DIR)/$(BINARY) ./cmd/mtx
 
+install:
+	go install -ldflags="-s -w" -trimpath ./cmd/slk
+
 test:
 	go test -tags $(TAGS) ./... -race
 

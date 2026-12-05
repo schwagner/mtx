@@ -24,7 +24,7 @@ import (
 const viewLimit = 100
 
 func (b *Backend) wireViews(app *ui.App) {
-	app.SetActivityService(core.NewActivityService(b.fetchActivity, b.hydrateActivity))
+	app.SetActivityService(core.NewActivityService(core.ActivityServiceFuncs{Fetch: b.fetchActivity, Hydrate: b.hydrateActivity}))
 }
 
 // summaryText renders an event as a single line of TUI text.

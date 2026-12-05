@@ -1,6 +1,7 @@
 package thread
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	stdimage "image"
@@ -10,15 +11,40 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/schwagner/mtx/internal/bubbles/entrylist"
 	"github.com/schwagner/mtx/internal/config"
 	emojiutil "github.com/schwagner/mtx/internal/emoji"
 	imgpkg "github.com/schwagner/mtx/internal/image"
 	"github.com/schwagner/mtx/internal/ui/imgrender"
 	"github.com/schwagner/mtx/internal/ui/messages"
+	"github.com/schwagner/mtx/internal/ui/messages/blockkit"
 	"github.com/schwagner/mtx/internal/ui/peerstatus"
 	"github.com/schwagner/mtx/internal/ui/styles"
+	"github.com/slack-go/slack"
 )
+
+// TestThreadAvatars_OptIn: the thread pane draws authors' avatars only
+// after SetShowAvatars(true) (#388).
+func TestThreadAvatars_OptIn(t *testing.T) {
+	m := New()
+	m.SetAvatarFunc(func(userID string) string { return "<" + userID + ">" })
+	parent := messages.MessageItem{TS: "1700000001.000000", UserID: "U1", UserName: "alice", Text: "parent message"}
+	replies := []messages.MessageItem{{TS: "1700000002.000000", UserID: "U2", UserName: "bob", Text: "reply 1"}}
+	m.SetThread(parent, replies, "C123", "1700000001.000000")
+
+	if out := ansi.Strip(m.View(30, 80)); strings.Contains(out, "<U1>") || strings.Contains(out, "<U2>") {
+		t.Fatalf("avatar drawn with thread avatars off:\n%s", out)
+	}
+	m.SetShowAvatars(true)
+	out := ansi.Strip(m.View(30, 80))
+	for _, want := range []string{"<U1>", "<U2>"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s with thread avatars on:\n%s", want, out)
+		}
+	}
+}
 
 func TestSetThread(t *testing.T) {
 	m := New()
@@ -64,6 +90,90 @@ func TestThreadViewUpdatesAuthorStatus(t *testing.T) {
 	if got := ansi.Strip(m.View(20, 60)); !strings.Contains(got, "bob "+peerstatus.HuddleGlyph) {
 		t.Fatalf("thread reply header does not replace the status with the huddle glyph:\n%s", got)
 	}
+}
+
+// A channel_join reply must render as a muted notice, matching the
+// main pane -- selecting one and pressing Enter opens it here.
+func TestThreadChannelJoinRendersAsSystemNotice(t *testing.T) {
+	m := New()
+	m.SetThread(
+		messages.MessageItem{TS: "1.0", UserID: "U1", UserName: "alice", Text: "parent"},
+		[]messages.MessageItem{{
+			TS: "2.0", UserID: "USLACKBOT", UserName: "Slackbot",
+			Text: "<@U3> has joined the channel", Timestamp: "10:30 AM", Subtype: "channel_join",
+		}},
+		"C1",
+		"1.0",
+	)
+	m.SetUserNames(map[string]string{"U3": "carol"})
+
+	got := ansi.Strip(m.View(20, 60))
+	if strings.Contains(got, "Slackbot") {
+		t.Errorf("channel_join reply shows the system bot's display name instead of a muted notice:\n%s", got)
+	}
+	if !strings.Contains(got, "carol") {
+		t.Errorf("channel_join reply text should still resolve the @mention to a display name:\n%s", got)
+	}
+}
+
+// A huddle message with empty text renders as a notice from its block
+// text in the thread pane too.
+func TestThreadHuddleRendersAsSystemNotice(t *testing.T) {
+	m := New()
+	m.SetThread(
+		messages.MessageItem{TS: "1.0", UserID: "U000", UserName: "alice", Text: "parent"},
+		[]messages.MessageItem{{
+			TS: "2.0", UserID: "USLACKBOT", UserName: "Slackbot", Timestamp: "10:30 AM",
+			Subtype: "huddle_thread",
+			Blocks: []blockkit.Block{blockkit.RichTextBlock{Elements: []slack.RichTextElement{
+				&slack.RichTextSection{
+					Type: slack.RTESection,
+					Elements: []slack.RichTextSectionElement{
+						&slack.RichTextSectionTextElement{Type: slack.RTSEText, Text: "A huddle started"},
+					},
+				},
+			}}},
+		}},
+		"C1",
+		"1.0",
+	)
+
+	got := ansi.Strip(m.View(20, 60))
+	if strings.Contains(got, "Slackbot") {
+		t.Errorf("huddle reply shows the system bot's name instead of a notice:\n%s", got)
+	}
+	if !strings.Contains(got, "A huddle started") {
+		t.Errorf("huddle notice text missing:\n%s", got)
+	}
+}
+
+// A notice in the thread pane is centred and bold like a date separator.
+func TestThreadNoticeCentredAndBold(t *testing.T) {
+	m := New()
+	m.SetThread(
+		messages.MessageItem{TS: "1.0", UserID: "U000", UserName: "alice", Text: "parent"},
+		[]messages.MessageItem{{
+			TS: "2.0", UserID: "USLACKBOT", UserName: "Slackbot", Timestamp: "10:30 AM",
+			Subtype: "channel_join", Text: "<@U2> has joined the channel",
+		}},
+		"C1",
+		"1.0",
+	)
+	for _, line := range strings.Split(m.View(20, 60), "\n") {
+		plain := ansi.Strip(line)
+		i := strings.Index(plain, "has joined the channel")
+		if i < 0 {
+			continue
+		}
+		if i < 15 {
+			t.Errorf("notice starts at column %d, want it centred: %q", i, plain)
+		}
+		if !strings.Contains(line, "\x1b[1;") {
+			t.Errorf("notice is not bold: %q", line)
+		}
+		return
+	}
+	t.Fatal("notice row not found")
 }
 
 func TestClear(t *testing.T) {
@@ -243,7 +353,7 @@ func TestUpdateMessageInPlace_Found(t *testing.T) {
 	}
 	m.SetThread(parent, replies, "C1", "P1")
 
-	if !m.UpdateMessageInPlace("R1", "new reply") {
+	if !m.UpdateMessageInPlace(messages.MessageItem{TS: "R1", Text: "new reply", IsEdited: true}) {
 		t.Fatal("expected true updating R1")
 	}
 	if m.replies[0].Text != "new reply" {
@@ -262,7 +372,7 @@ func TestUpdateMessageInPlace_NotFound(t *testing.T) {
 	m.SetThread(messages.MessageItem{TS: "P1"}, []messages.MessageItem{
 		{TS: "R1", Text: "a"},
 	}, "C1", "P1")
-	if m.UpdateMessageInPlace("nope", "x") {
+	if m.UpdateMessageInPlace(messages.MessageItem{TS: "nope", Text: "x"}) {
 		t.Error("expected false for missing TS")
 	}
 }
@@ -341,7 +451,7 @@ func TestUpdateParentInPlace_Match(t *testing.T) {
 	m := New()
 	parent := messages.MessageItem{TS: "P1", Text: "parent original"}
 	m.SetThread(parent, nil, "C1", "P1")
-	if !m.UpdateParentInPlace("P1", "parent edited") {
+	if !m.UpdateParentInPlace(messages.MessageItem{TS: "P1", Text: "parent edited", IsEdited: true}) {
 		t.Fatal("expected true")
 	}
 	if m.ParentMsg().Text != "parent edited" {
@@ -355,7 +465,7 @@ func TestUpdateParentInPlace_Match(t *testing.T) {
 func TestUpdateParentInPlace_NoMatch(t *testing.T) {
 	m := New()
 	m.SetThread(messages.MessageItem{TS: "P1", Text: "parent"}, nil, "C1", "P1")
-	if m.UpdateParentInPlace("OTHER", "x") {
+	if m.UpdateParentInPlace(messages.MessageItem{TS: "OTHER", Text: "x"}) {
 		t.Error("expected false when TS does not match parent")
 	}
 	if m.ParentMsg().Text != "parent" {
@@ -635,8 +745,8 @@ func TestThreadPatchUserName_InvalidatesCacheEvenWithNoMatchingRows(t *testing.T
 // TestHitTestReaction_OnPill asserts that the thread panel records a
 // hit rect for every rendered reaction pill, and that HitTestReaction
 // returns the correct (replyIdx, emoji) when a click lands inside the
-// pill's pane-local coordinates (which include the chromeHeight offset
-// for the thread chrome above the replies).
+// pill's content-relative coordinates (row 0 is the first row under the
+// thread chrome, which the App subtracts before calling).
 func TestHitTestReaction_OnPill(t *testing.T) {
 	m := New()
 	parent := messages.MessageItem{TS: "1.0", UserID: "alice", UserName: "alice", Text: "p"}
@@ -657,21 +767,23 @@ func TestHitTestReaction_OnPill(t *testing.T) {
 	// Render at a generous size so the reactions fit without wrap.
 	_ = m.View(30, 80)
 
-	if len(m.lastReactionHits) != 2 {
-		t.Fatalf("expected 2 reaction hit rects, got %d", len(m.lastReactionHits))
+	hits := reactionFrameHits(m)
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 reaction hit rects, got %d", len(hits))
 	}
 
-	h := m.lastReactionHits[0]
-	if h.rowEnd <= h.rowStart || h.colEnd <= h.colStart {
-		t.Fatalf("reaction hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.rowStart, h.rowEnd, h.colStart, h.colEnd)
+	h := hits[0]
+	if h.RowEnd <= h.RowStart || h.ColEnd <= h.ColStart {
+		t.Fatalf("reaction hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.RowStart, h.RowEnd, h.ColStart, h.ColEnd)
 	}
-	// Rows should be at or below the chromeHeight (replies area).
-	if h.rowStart < m.chromeHeight {
-		t.Errorf("reaction hit rowStart=%d should be >= chromeHeight=%d", h.rowStart, m.chromeHeight)
+	// Rows are content-relative since Phase 3 (divergence 6 converged
+	// on messages' frame): a reply's pill sits below the parent block.
+	if parentRows := len(m.list.Entries()[0].Lines); h.RowStart < parentRows {
+		t.Errorf("reaction hit rowStart=%d should be >= the parent block's %d rows", h.RowStart, parentRows)
 	}
 
-	rowMid := (h.rowStart + h.rowEnd) / 2
-	colMid := (h.colStart + h.colEnd) / 2
+	rowMid := (h.RowStart + h.RowEnd) / 2
+	colMid := (h.ColStart + h.ColEnd) / 2
 	replyIdx, emoji, ok := m.HitTestReaction(rowMid, colMid)
 	if !ok {
 		t.Fatalf("HitTestReaction(%d,%d) returned ok=false inside recorded rect", rowMid, colMid)
@@ -699,17 +811,17 @@ func TestHitTestReaction_NoHitsWithoutReactions(t *testing.T) {
 	}
 	m.SetThread(parent, replies, "C1", "1.0")
 	_ = m.View(20, 80)
-	if len(m.lastReactionHits) != 0 {
-		t.Errorf("expected 0 reaction hits, got %d", len(m.lastReactionHits))
+	if hits := reactionFrameHits(m); len(hits) != 0 {
+		t.Errorf("expected 0 reaction hits, got %d", len(hits))
 	}
 	if _, _, ok := m.HitTestReaction(0, 0); ok {
 		t.Error("HitTestReaction with no reactions should always return ok=false")
 	}
 }
 
-// Parent message now lives at the top of the scrollable viewContent (not
+// Parent message lives at the top of the scrollable list (entry 0, not
 // pinned in chrome). This means: (1) chromeHeight no longer counts the
-// parent rows, (2) the parent shows up in viewContent above the replies,
+// parent rows, (2) the parent shows up in the list above the replies,
 // (3) ScrollDown moves the parent out of view, leaving the replies. Pins
 // the issue-#23 follow-up: a long parent must not block the reply area.
 func TestThreadView_ParentScrollsWithReplies(t *testing.T) {
@@ -733,11 +845,11 @@ func TestThreadView_ParentScrollsWithReplies(t *testing.T) {
 		t.Errorf("chromeHeight = %d, want 2 (header + separator only)", m.chromeHeight)
 	}
 
-	// viewContent must start with the parent block (LONGPARENT) BEFORE
-	// the first reply marker. Find the first occurrence of each and
-	// assert ordering inside viewContent.
-	pIdx := strings.Index(m.viewContent, "LONGPARENT")
-	rIdx := strings.Index(m.viewContent, "REPLY_MARKER")
+	// The laid-out rows (joinedContent) must start with the parent block
+	// (LONGPARENT) BEFORE the first reply marker. Find the first
+	// occurrence of each and assert ordering in them.
+	pIdx := strings.Index(joinedContent(m), "LONGPARENT")
+	rIdx := strings.Index(joinedContent(m), "REPLY_MARKER")
 	if pIdx < 0 {
 		t.Fatal("viewContent missing parent body")
 	}
@@ -748,11 +860,11 @@ func TestThreadView_ParentScrollsWithReplies(t *testing.T) {
 		t.Errorf("parent (idx %d) must precede first reply (idx %d) in viewContent", pIdx, rIdx)
 	}
 
-	// entryOffsets[0] is now offset by the parent block's height -- not 0
-	// as in the old layout. Defends the math used by snap + reaction-hit
-	// translation + ClickAt.
-	if len(m.entryOffsets) == 0 || m.entryOffsets[0] == 0 {
-		t.Errorf("entryOffsets[0] = %v, want > 0 (parent block precedes first reply)", m.entryOffsets)
+	// The first reply's line offset is now past the parent block's
+	// height -- not 0 as in the old layout. Defends the math used by snap +
+	// reaction-hit translation + ClickAt.
+	if len(m.replyEntries) == 0 || replyOffset(m, 0) <= 0 {
+		t.Errorf("reply 0 offset = %d, want > 0 (parent block precedes first reply)", replyOffset(m, 0))
 	}
 }
 
@@ -775,7 +887,7 @@ func TestThreadView_HasScrollbarWhenOverflowing(t *testing.T) {
 
 	view := m.View(40, 10)
 	// Scrollbar uses '│' (track) and '█' (thumb). With 30 replies in a
-	// 10-row pane, totalLines >> pane height, so scrollbar.Overlay
+	// 10-row pane, the list total >> pane height, so scrollbar.Overlay
 	// definitely draws.
 	if !strings.ContainsRune(view, '│') && !strings.ContainsRune(view, '█') {
 		t.Fatalf("expected scrollbar glyph in overflowing thread view; got:\n%s", view)
@@ -796,7 +908,7 @@ func TestThreadModel_SetEmojiContext_InvalidatesCache(t *testing.T) {
 	_ = m.View(80, 24)
 
 	startVersion := m.Version()
-	m.SetEmojiContext(EmojiContext{
+	m.SetEmojiContext(messages.EmojiContext{
 		PlaceCtx: emojiutil.PlaceContext{},
 		Cells:    2,
 		Customs:  nil,
@@ -842,7 +954,7 @@ func TestThreadModel_RenderReplyWithImageEmoji_WarmCache(t *testing.T) {
 	})
 
 	m := New()
-	m.SetEmojiContext(EmojiContext{
+	m.SetEmojiContext(messages.EmojiContext{
 		PlaceCtx: emojiutil.PlaceContext{Fetcher: ff},
 		Cells:    2,
 		Customs:  nil,
@@ -860,6 +972,89 @@ func TestThreadModel_RenderReplyWithImageEmoji_WarmCache(t *testing.T) {
 	}
 	if strings.Contains(out, ":thumbsup:") {
 		t.Errorf("thread view contains literal :thumbsup: text; image mode did not replace it\noutput=%q", out)
+	}
+}
+
+func TestThreadView_ParentStatusImageUploads(t *testing.T) {
+	t.Setenv("TMUX", "")
+	emojiutil.SetImageMode(true, 2)
+	t.Cleanup(func() { emojiutil.SetImageMode(false, 2) })
+	for _, tc := range []struct {
+		name, replyUser string
+	}{
+		{"no replies", ""},
+		{"unrelated reply", "U_OTHER"},
+		{"same status in reply", "U_PARENT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const imageURL = "https://example.test/parent-status.png"
+			key := emojiutil.EmojiCacheKey(imageURL)
+			kitty := imgpkg.NewKittyRenderer(imgpkg.NewRegistry())
+			kitty.SetSource(key, stdimage.NewRGBA(stdimage.Rect(0, 0, 2, 2)))
+			placed := kitty.RenderKey(key, stdimage.Pt(2, 1))
+			fetcher := newFakePlaceFetcher()
+			fetcher.setPrerendered(key, stdimage.Pt(2, 1), placed)
+			parent := messages.MessageItem{
+				TS: "1700000001.000000", UserID: "U_PARENT",
+				UserName: "parent-author", Text: "Parent body",
+			}
+			var replies []messages.MessageItem
+			if tc.replyUser != "" {
+				replies = []messages.MessageItem{{
+					TS: "1700000002.000000", UserID: tc.replyUser,
+					UserName: "reply-author", Text: "Plain reply",
+				}}
+			}
+			m := New()
+			m.SetThread(parent, replies, "C_FIXTURE", parent.TS)
+			m.SetUserStatuses(map[string]peerstatus.Status{
+				parent.UserID: {Emoji: ":pager:", Text: "On call"},
+			})
+			m.SetEmojiContext(messages.EmojiContext{
+				PlaceCtx: emojiutil.PlaceContext{Fetcher: fetcher}, Cells: 2,
+				Customs: map[string]string{"pager": imageURL},
+			})
+			var uploads bytes.Buffer
+			oldOutput := imgpkg.KittyOutput
+			imgpkg.KittyOutput = imgpkg.SerializeOutput(&uploads)
+			t.Cleanup(func() { imgpkg.KittyOutput = oldOutput })
+			const width, height = 80, 24
+			frame := m.View(height, width)
+			canvas := lipgloss.NewCanvas(width, height)
+			canvas.Compose(lipgloss.NewLayer(frame))
+			parentCells := 0
+			for y, line := range strings.Split(frame, "\n") {
+				if !strings.Contains(ansi.Strip(line), parent.UserName) {
+					continue
+				}
+				for x := range width {
+					cell := canvas.CellAt(x, y)
+					if cell == nil || !strings.HasPrefix(cell.Content, string(imgpkg.PlaceholderRune)) {
+						continue
+					}
+					parentCells++
+					if cell.Style.Fg == nil {
+						t.Fatal("parent status placement lost its image ID")
+					}
+					r, g, b, _ := cell.Style.Fg.RGBA()
+					if got := (r>>8)<<16 | (g>>8)<<8 | b>>8; got != placed.ID {
+						t.Fatalf("parent status references image %d, want %d", got, placed.ID)
+					}
+				}
+			}
+			if parentCells != 2 {
+				t.Fatalf("parent status has %d image cells, want both cells", parentCells)
+			}
+			marker := fmt.Sprintf("\x1b_Ga=T,f=100,t=d,i=%d,", placed.ID)
+			if count := strings.Count(uploads.String(), marker); count != 1 {
+				t.Errorf("parent status image %d uploaded %d times, want once before drawing", placed.ID, count)
+			}
+			uploads.Reset()
+			_ = m.View(height, width)
+			if uploads.Len() != 0 {
+				t.Errorf("unchanged frame retransmitted an already uploaded status: %q", uploads.String())
+			}
+		})
 	}
 }
 
@@ -1002,7 +1197,7 @@ func TestScrollAnchorPreservedAcrossWidening(t *testing.T) {
 	// Anchor on the last line of a mid-list entry, away from either end
 	// so the final maxYOffset clamp doesn't mask the bug.
 	midIdx := 75
-	m.vp.SetYOffset(m.entryOffsets[midIdx] + m.cache[midIdx].height - 1)
+	m.list.SetYOffset(replyOffset(m, midIdx) + len(m.replyEntries[midIdx].Lines) - 1)
 	before := m.View(20, 30)
 	beforeTop := topMarkedReply(t, before)
 
@@ -1024,53 +1219,141 @@ func TestScrollAnchorBottomPreservedAcrossWidthResize(t *testing.T) {
 
 	_ = m.View(20, 40) // narrower pane: content grows taller
 
-	if m.vp.YOffset()+m.vp.Height() < m.totalLines {
+	if m.list.YOffset()+m.list.Height() < m.list.Total() {
 		t.Errorf("resize un-pinned a bottom-anchored viewport: YOffset=%d vpHeight=%d totalLines=%d",
-			m.vp.YOffset(), m.vp.Height(), m.totalLines)
+			m.list.YOffset(), m.list.Height(), m.list.Total())
 	}
 }
 
 // TestScrollAnchorAtTopOfThreadPreservedAcrossWidthResize asserts the
 // YOffset==0 boundary specifically: it stays 0 (there is nowhere lower to
-// clamp to). This does NOT exercise the general "scrolled inside the parent
-// prefix" case -- see TestScrollAnchorInsideParentPrefixNotPreservedAcrossWidthResize
-// for that, and gammons/slk#254 for why it isn't fixed yet.
+// clamp to). The general "scrolled inside the parent" case is
+// TestScrollAnchorInsideParentPreservedAcrossWidthResize.
 func TestScrollAnchorAtTopOfThreadPreservedAcrossWidthResize(t *testing.T) {
 	parent := messages.MessageItem{TS: "100.0", UserName: "alice", Text: "the parent message"}
 	m := New()
 	m.SetThread(parent, markedReplies(40), "C1", "100.0")
 	_ = m.View(20, 80)
-	m.vp.SetYOffset(0)
+	m.list.SetYOffset(0)
 
 	_ = m.View(20, 40) // narrower pane: parent block also rewraps
 
-	if got := m.vp.YOffset(); got != 0 {
+	if got := m.list.YOffset(); got != 0 {
 		t.Errorf("resize scrolled a top-of-thread viewport away from the top: YOffset=%d, want 0", got)
 	}
 }
 
-// TestScrollAnchorInsideParentPrefixNotPreservedAcrossWidthResize pins the
-// CURRENT, known-limited behavior (gammons/slk#254): entryAndOffsetForLine
-// returns ok=false for a line inside the parent-message prefix, the
-// resize-anchor switch has no case for that, and the pre-resize YOffset
-// carries through unchanged into the rewrapped content -- landing on
-// whatever reply now falls at that stale line number. This documents the
-// gap rather than asserting the desired behavior; flip it to assert
-// preservation once #254 is fixed.
-func TestScrollAnchorInsideParentPrefixNotPreservedAcrossWidthResize(t *testing.T) {
+// TestScrollAnchorInsideParentPreservedAcrossWidthResize is #254: a
+// viewport scrolled inside a long parent message stays inside the parent
+// when a wider pane rewraps it to far fewer lines, instead of carrying the
+// stale offset into the reply list.
+func TestScrollAnchorInsideParentPreservedAcrossWidthResize(t *testing.T) {
 	parent := messages.MessageItem{TS: "100.0", UserName: "alice", Text: strings.Repeat("word ", 300)}
 	m := New()
 	m.SetThread(parent, markedReplies(40), "C1", "100.0")
 	_ = m.View(20, 30) // narrow: parent wraps to many lines
-	m.vp.SetYOffset(40)
+	m.list.SetYOffset(40)
 
 	before := m.View(20, 30)
 	if threadMarkRE.MatchString(before) {
 		t.Fatalf("test setup: viewport should be inside the parent, not a reply:\n%s", before)
 	}
+	raw := m.list.YOffset()
 
-	after := m.View(20, 200) // widen: parent shrinks to far fewer lines
-	if !threadMarkRE.MatchString(after) {
-		t.Fatalf("expected the known limitation (jump into a reply) to still reproduce; if this now fails, #254 was fixed -- replace this test with a real preservation assertion")
+	_ = m.View(20, 200) // widen: parent shrinks to far fewer lines
+	parentLines := len(m.list.Entries()[0].Lines)
+	if raw < parentLines {
+		t.Fatalf("test setup: raw offset %d is still inside the %d-line widened parent, so it cannot tell anchoring from keeping the raw offset", raw, parentLines)
+	}
+	if got := m.list.YOffset(); got >= parentLines {
+		t.Errorf("YOffset after widening = %d, want it inside the %d-line parent", got, parentLines)
+	}
+}
+
+// replyOffset is the absolute line reply k starts on, for tests that used
+// to read entryOffsets (which then held only replies).
+func replyOffset(m *Model, k int) int {
+	i, ok := m.list.IndexOf(m.replies[k].TS)
+	if !ok {
+		return -1
+	}
+	return m.list.Offsets()[i]
+}
+
+// joinedContent is every laid-out row, for tests that used to read
+// viewContent.
+func joinedContent(m *Model) string {
+	var rows []string
+	for _, e := range m.list.Entries() {
+		rows = append(rows, e.Lines...)
+	}
+	return strings.Join(rows, "\n")
+}
+
+// reactionFrameHits is the last frame's reaction hits, for tests that
+// used to read lastReactionHits.
+func reactionFrameHits(m *Model) []entrylist.FrameHit {
+	var out []entrylist.FrameHit
+	for _, h := range m.list.Hits() {
+		if h.Kind == entrylist.HitReaction {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// A refetch that returns the replies already on screen keeps their
+// rendered cache (#396). A changed reply, or another thread, rebuilds it.
+func TestSetThread_SameRepliesKeepRenderCache(t *testing.T) {
+	m := New()
+	parent := messages.MessageItem{TS: "1700000001.000000", UserName: "alice", Text: "parent message"}
+	replies := func() []messages.MessageItem {
+		return []messages.MessageItem{
+			{TS: "1700000002.000000", UserName: "bob", Text: "reply 1", Reactions: []messages.ReactionItem{{Emoji: "tada", Count: 1, UserIDs: []string{"U1"}}}},
+			{TS: "1700000003.000000", UserName: "charlie", Text: "reply 2"},
+		}
+	}
+	m.SetThread(parent, replies(), "C123", "1700000001.000000")
+	m.View(30, 80)
+	if m.cache == nil {
+		t.Fatal("View did not build the reply cache")
+	}
+
+	m.SetThread(parent, replies(), "C123", "1700000001.000000")
+	if m.cache == nil {
+		t.Error("same replies dropped the reply cache")
+	}
+	if got := m.View(30, 80); !strings.Contains(got, "reply 2") {
+		t.Errorf("view after a same-replies SetThread lost a reply:\n%s", got)
+	}
+
+	changed := replies()
+	changed[1].Text = "reply 2, edited"
+	m.SetThread(parent, changed, "C123", "1700000001.000000")
+	if m.cache != nil {
+		t.Error("a changed reply kept the stale reply cache")
+	}
+	if got := m.View(30, 80); !strings.Contains(got, "reply 2, edited") {
+		t.Errorf("view does not show the edited reply:\n%s", got)
+	}
+
+	m.SetThread(parent, changed, "C999", "1700000001.000000")
+	if m.cache != nil {
+		t.Error("another channel's thread kept the reply cache")
+	}
+
+	// Reaction navigation on an earlier reply is drawn in its cached
+	// rows, and the selection moves to the newest reply, so the cache
+	// is rebuilt.
+	m.SetThread(parent, replies(), "C123", "1700000001.000000")
+	m.MoveUp()
+	m.EnterReactionNav()
+	if !m.ReactionNavActive() {
+		t.Fatal("reaction navigation did not start on reply 1")
+	}
+	m.View(30, 80)
+	m.SetThread(parent, replies(), "C123", "1700000001.000000")
+	if m.cache != nil {
+		t.Error("same replies kept the cache with reaction navigation on another reply")
 	}
 }

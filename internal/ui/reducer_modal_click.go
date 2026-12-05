@@ -20,37 +20,31 @@
 //     single glyph rather than a row (the
 //     profile dialog's 📋), ClickAt tests
 //     the exact cell and a hit synthesises
-//     the modal's activation key.
+//     the modal's activation key. The
+//     confirm prompt's buttons are point
+//     targets too, but a hit calls onPoint
+//     to press the clicked button directly:
+//     a synthesised Enter would confirm.
 //
 // Geometry comes from each modal's BoxSize, mirroring the centering done
 // by overlay.DimmedOverlay so the hit-test lines up with what was drawn.
+// The contract (chrome.Boxed, chrome.Clickable) is declared in
+// internal/bubbles/chrome and asserted by each modal package.
 package ui
 
 import (
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
+	"github.com/schwagner/mtx/internal/ui/userprofile"
 )
 
-// boxedOverlay is implemented by every modal overlay: it reports the
-// outer dimensions of its centered box so the router can detect clicks
-// that fall outside it.
-type boxedOverlay interface {
-	BoxSize(termWidth, termHeight int) (int, int)
-}
-
-// clickableOverlay is a boxedOverlay whose contents include a selectable
-// list. ClickRow moves the selection to the row at box-local localY and
-// reports whether a row was actually hit.
-type clickableOverlay interface {
-	boxedOverlay
-	ClickRow(termWidth, termHeight, localY int) bool
-}
-
-// pointClickable is a boxedOverlay whose hot spot is a single cell range
-// rather than a list row. ClickAt reports whether the box-local cell
-// (localX, localY) is on it. A modal implements this or
-// clickableOverlay, not both.
+// pointClickable is a chrome.Boxed modal whose hot spot is a single cell
+// range rather than a list row. ClickAt reports whether the box-local
+// cell (localX, localY) is on it. A modal implements this or
+// chrome.Clickable, not both.
 type pointClickable interface {
-	boxedOverlay
+	chrome.Boxed
 	ClickAt(termWidth, termHeight, localX, localY int) bool
 }
 
@@ -58,10 +52,14 @@ type pointClickable interface {
 // optional list- or point-hit-testing, and the key to synthesise on a
 // hit.
 type modalClickTarget struct {
-	box        boxedOverlay
-	click      clickableOverlay // nil for non-list modals (e.g. confirm)
+	box        chrome.Boxed
+	click      chrome.Clickable // nil for non-list modals (e.g. confirm)
 	activation tea.KeyMsg       // nil when a row click has no activation (help)
 	point      pointClickable   // nil unless the modal has a point hot spot
+	onPoint    func() tea.Cmd   // set: a point hit calls this instead of synthesising activation
+	// onInside runs for a left click inside the box that missed every
+	// point target: the app dialog starts a text selection there.
+	onInside func(localX, localY int) tea.Cmd
 }
 
 // activeModalClickTarget resolves the modal addressed by the current
@@ -81,21 +79,58 @@ func (a *App) activeModalClickTarget() (modalClickTarget, bool) {
 		return modalClickTarget{box: &a.themeSwitcher, click: &a.themeSwitcher, activation: enter}, true
 	case ModePresenceMenu:
 		return modalClickTarget{box: &a.presenceMenu, click: &a.presenceMenu, activation: enter}, true
+	case ModeStatusDialog:
+		// A click picks when the status clears; Enter still sets it.
+		return modalClickTarget{box: &a.statusDialog, click: &a.statusDialog, activation: nil}, true
 	case ModeReactionPicker:
 		return modalClickTarget{box: a.reactionPicker, click: a.reactionPicker, activation: enter}, true
 	case ModeNewMessage:
 		return modalClickTarget{box: &a.newMessagePicker, click: &a.newMessagePicker, activation: space}, true
+	case ModeMarks:
+		return modalClickTarget{box: &a.marksOverlay, click: &a.marksOverlay, activation: enter}, true
+	case ModeDrafts:
+		return modalClickTarget{box: &a.draftList, click: &a.draftList, activation: enter}, true
+	case ModeSuppressed:
+		// A click only moves the highlight: removing is a key.
+		return modalClickTarget{box: &a.suppressList, click: &a.suppressList, activation: nil}, true
 	case ModeHelp:
 		// Help has no activation: clicking a row only moves the highlight.
 		return modalClickTarget{box: &a.help, click: &a.help, activation: nil}, true
 	case ModeConfirm:
-		// Confirm has no list: outside dismisses, inside is a no-op.
-		return modalClickTarget{box: a.confirmPrompt}, true
+		// A click on a button presses it directly; elsewhere inside is a
+		// no-op, outside dismisses.
+		box := confirmPromptBox{&a.confirmPrompt}
+		return modalClickTarget{box: box, point: box, onPoint: a.pressConfirmPromptHighlighted}, true
 	case ModeUserProfile:
-		// Read-only: the only hot spot is the email's 📋, which does
-		// what e does. Inside elsewhere is a no-op.
-		e := tea.KeyPressMsg{Code: 'e', Text: "e"}
-		return modalClickTarget{box: a.userProfile, activation: e, point: a.userProfile}, true
+		// The hot spots are the email's 📋 and, when the huddle row
+		// carries one, its 📋: a click does what e / c does. Inside
+		// elsewhere is a no-op. ClickAt records which hot spot it hit
+		// in the model, so the onPoint can dispatch the right copy.
+		return modalClickTarget{
+			box:   a.userProfile,
+			point: a.userProfile,
+			onPoint: func() tea.Cmd {
+				if a.userProfile.LastClickTarget() == userprofile.ClickTargetHuddle {
+					return copyProfileHuddle(a)
+				}
+				return copyProfileEmail(a)
+			},
+		}, true
+	case ModeAppView:
+		// A click on a button presses it directly; elsewhere in the
+		// body starts a text selection, which copies on release, and
+		// outside dismisses the dialog.
+		return modalClickTarget{
+			box:   &a.appView,
+			point: &a.appView,
+			onPoint: func() tea.Cmd {
+				return a.clickAppViewAction(a.appView.LastClickAction())
+			},
+			onInside: func(localX, localY int) tea.Cmd {
+				a.appView.BeginSelectionAt(localX, localY)
+				return nil
+			},
+		}, true
 	}
 	return modalClickTarget{}, false
 }
@@ -107,8 +142,15 @@ func reduceModalClick(a *App, m tea.MouseClickMsg) tea.Cmd {
 
 	target, ok := a.activeModalClickTarget()
 	if !ok {
-		// Modal mode with no resolvable box: any click dismisses.
-		return esc()
+		// Modal mode with no resolvable box: any click dismisses. The
+		// link/file picker's Esc while filtering only clears the filter,
+		// so a second Esc closes it, as for :ws below. Both go through
+		// the mode handler, which also rechecks waiting action dialogs.
+		cmd := esc()
+		if a.mode == ModeLinkPicker {
+			return esc()
+		}
+		return cmd
 	}
 
 	w, h := target.box.BoxSize(a.width, a.height)
@@ -123,13 +165,28 @@ func reduceModalClick(a *App, m tea.MouseClickMsg) tea.Cmd {
 
 	// Outside the box -> dismiss.
 	if m.X < startX || m.X >= startX+w || m.Y < startY || m.Y >= startY+h {
-		return esc()
+		cmd := esc()
+		// :ws with workspace_picker_vim_keys: Esc while filtering only
+		// leaves the filter, so a second Esc closes it. Both go through
+		// the mode handler, which also rechecks waiting action dialogs.
+		if a.mode == ModeWorkspaceFinder {
+			return esc()
+		}
+		return cmd
 	}
 
-	// Inside the box on a point hot spot -> its activation.
+	// Inside the box on a point hot spot -> its press, or its activation.
 	if target.point != nil {
-		if target.activation != nil && target.point.ClickAt(a.width, a.height, m.X-startX, m.Y-startY) {
-			return dispatchModeKey(a, target.activation)
+		if target.point.ClickAt(a.width, a.height, m.X-startX, m.Y-startY) {
+			if target.onPoint != nil {
+				return target.onPoint()
+			}
+			if target.activation != nil {
+				return dispatchModeKey(a, target.activation)
+			}
+		}
+		if target.onInside != nil {
+			return target.onInside(m.X-startX, m.Y-startY)
 		}
 		return nil
 	}

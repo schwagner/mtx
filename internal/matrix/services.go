@@ -56,7 +56,7 @@ func (b *Backend) Wire(app *ui.App) {
 	b.wireViews(app)
 	recent := newRecentEmoji(b.RecentEmojiPath)
 	app.SetReactionService(core.NewReactionService(b.addReaction, b.removeReaction, recent.load, recent.record))
-	app.SetPresenceService(core.NewPresenceService(nil, b.sendTyping))
+	app.SetPresenceService(core.NewPresenceService(nil, b.sendTyping, nil, nil))
 	app.SetUnreadService(core.NewUnreadService(b.ReadStates, b.UnreadWorkspaces))
 	app.SetWorkspaceService(core.NewWorkspaceService(b.switchWorkspace))
 	app.SetSearchService(core.NewSearchService(core.SearchServiceFuncs{

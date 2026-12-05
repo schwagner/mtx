@@ -115,3 +115,66 @@ func TestLegacyOpenStillWorks(t *testing.T) {
 		t.Errorf("Open() default scope = %v, want ScopeGlobal", m.Scope())
 	}
 }
+
+func TestNeighbor(t *testing.T) {
+	m := New()
+	m.SetItems([]string{"Dark", "Light", "Dracula"})
+	for _, tc := range []struct {
+		current string
+		step    int
+		want    string
+	}{
+		{"Dark", 1, "Light"},
+		{"Light", -1, "Dark"},
+		{"Dracula", 1, "Dark"},  // wraps forward
+		{"Dark", -1, "Dracula"}, // wraps backward
+		{"dracula", 1, "Dark"},  // case-insensitive
+		{"Nord", 1, "Dark"},     // not listed: forward starts at the first
+		{"Nord", -1, "Dracula"}, // not listed: backward starts at the last
+		{"", 1, "Dark"},
+		{"Dark", 4, "Light"}, // larger steps wrap too
+		{"Dark", -4, "Dracula"},
+	} {
+		if got := m.Neighbor(tc.current, tc.step); got != tc.want {
+			t.Errorf("Neighbor(%q, %d) = %q, want %q", tc.current, tc.step, got, tc.want)
+		}
+	}
+}
+
+func TestNeighborWithNoItems(t *testing.T) {
+	m := New()
+	if got := m.Neighbor("Dark", 1); got != "" {
+		t.Errorf("Neighbor on an empty list = %q, want \"\"", got)
+	}
+}
+
+// A CJK IME commit arrives as one key per rune: each must reach the
+// query, and backspace must drop a whole rune.
+func TestHandleKey_NonASCIIQuery(t *testing.T) {
+	m := New()
+	m.Open()
+	m.HandleKey("中")
+	m.HandleKey("文")
+	if m.query != "中文" {
+		t.Fatalf("query = %q, want %q", m.query, "中文")
+	}
+	m.HandleKey("backspace")
+	if m.query != "中" {
+		t.Errorf("after backspace query = %q, want %q", m.query, "中")
+	}
+}
+
+// A theme reload can change the items while the switcher is open: the
+// list is refiltered and the highlighted theme stays highlighted.
+func TestSetItemsWhileOpenKeepsTheHighlightedTheme(t *testing.T) {
+	m := New()
+	m.SetItems([]string{"Dark", "Dracula", "Nord"})
+	m.Open()
+	m.HandleKey("d")
+	m.HandleKey("down") // Dracula
+	m.SetItems([]string{"Aurora", "Dark", "Dracula", "Dusk", "Nord"})
+	result := m.HandleKey("enter")
+	if result == nil || result.Name != "Dracula" {
+		t.Errorf("after SetItems: enter picked %v, want Dracula", result)
+	}
+}

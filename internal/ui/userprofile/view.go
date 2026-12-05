@@ -6,7 +6,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/muesli/reflow/truncate"
 
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
 	slkemoji "github.com/schwagner/mtx/internal/emoji"
+	imgpkg "github.com/schwagner/mtx/internal/image"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/overlay"
 	"github.com/schwagner/mtx/internal/ui/peerstatus"
@@ -28,12 +30,24 @@ const CopyIcon = "\U0001F4CB" // 📋
 // copyFooter is the footer while there is an email to copy.
 const copyFooter = "e copy email \u00b7 K / esc / q close"
 
-// boxLayout is one rendered box and where its copy icon landed, in
-// box-local cells (border included); iconRow is -1 when no icon was
-// drawn (no email, still loading, or the details were dropped).
+// huddleFooter is the footer while there is a huddle link to copy but
+// no email.
+const huddleFooter = "c huddle link \u00b7 K / esc / q close"
+
+// boxLayout is one rendered box and where its point hot spots landed,
+// in box-local cells (border included); a row of -1 means that hot spot
+// was not drawn (no email, no huddle link, still loading, or the rows
+// were dropped for height).
 type boxLayout struct {
-	box              string
+	box string
+	// iconRow/iconCol is the email's 📋.
 	iconRow, iconCol int
+	// huddleRow/huddleCol is the huddle row's 📋.
+	huddleRow, huddleCol int
+	// avatarRow/avatarCol is the avatar's top-left cell, -1 when this
+	// frame draws no sixel avatar (the half-block one is text, which
+	// needs no placement).
+	avatarRow, avatarCol int
 }
 
 // BoxSize returns the outer dimensions of the box the last frame drew,
@@ -50,17 +64,25 @@ func (m *Model) BoxSize(termW, termH int) (int, int) {
 	return lipgloss.Width(l.box), lipgloss.Height(l.box)
 }
 
-// ClickAt reports whether the box-local cell (x, y) is on the email's
-// copy icon as the last frame drew it.
+// ClickAt reports whether the box-local cell (x, y) is on a point hot
+// spot — the email's 📋 or, when the huddle row carries one, its 📋 —
+// as the last frame drew it. Which one it was is LastClickTarget; a
+// miss clears it.
 func (m *Model) ClickAt(termW, termH, x, y int) bool {
 	if !m.visible {
 		return false
 	}
 	l := m.layout(termW, termH, m.lastLive)
-	if l.iconRow < 0 || y != l.iconRow {
-		return false
+	if y == l.iconRow && l.iconRow >= 0 && x >= l.iconCol && x < l.iconCol+drawnWidth(CopyIcon) {
+		m.lastClickTarget = ClickTargetEmail
+		return true
 	}
-	return x >= l.iconCol && x < l.iconCol+drawnWidth(CopyIcon)
+	if y == l.huddleRow && l.huddleRow >= 0 && x >= l.huddleCol && x < l.huddleCol+drawnWidth(CopyIcon) {
+		m.lastClickTarget = ClickTargetHuddle
+		return true
+	}
+	m.lastClickTarget = ""
+	return false
 }
 
 // drawnWidth is the width the terminal draws s at. The copy icon is
@@ -70,22 +92,78 @@ func (m *Model) ClickAt(termW, termH, x, y int) bool {
 func drawnWidth(s string) int { return lipgloss.Width(s) }
 
 // ViewOverlay composites the modal onto background. Returns background
-// unchanged when hidden.
+// unchanged when hidden. When the live input carries a sixel avatar and
+// its slot fits the screen, it blanks the avatar's cells and records
+// where the box (and so the avatar) landed on screen, for the App's
+// sixel collector; when the slot would fall past the clipped screen, it
+// keeps the half-block avatar and places nothing.
 func (m *Model) ViewOverlay(termW, termH int, background string, live Live) string {
 	if !m.visible {
 		return background
 	}
 	m.lastLive = live
-	box := m.layout(termW, termH, live).box
-	if box == "" {
+	l := m.layout(termW, termH, live)
+	if l.box == "" {
+		m.lastSixel = nil
 		return background
 	}
-	result := overlay.DimmedOverlay(termW, termH, background, box, 0.5)
+	paint := m.avatarPaint(termW, termH, l, live)
+	if paint == nil && drawsSixelAvatar(live) {
+		// The avatar's slot falls past the clipped screen: the card is
+		// taller than the terminal. The painter does not clip its image,
+		// so the sixel avatar would smear past the frame; redraw with
+		// the half-block one, whose text clips with the card. The two
+		// avatars share one footprint, so the box — and with it the fit
+		// that just failed — cannot change.
+		live = live.withoutSixelAvatar()
+		m.lastLive = live
+		l = m.layout(termW, termH, live)
+	}
+	m.lastSixel = paint
+	result := overlay.DimmedOverlay(termW, termH, background, l.box, 0.5)
 	lines := strings.Split(result, "\n")
 	if len(lines) > termH {
 		lines = lines[:termH]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// withoutSixelAvatar returns live with the sixel bytes dropped, so the
+// half-block avatar draws instead.
+func (live Live) withoutSixelAvatar() Live {
+	live.AvatarSixel, live.AvatarSixelKey = nil, ""
+	return live
+}
+
+// avatarPaint is the placement the painter draws the avatar's sixel
+// image at, in absolute screen coordinates (0-based): where the modal
+// box lands (overlay.Centered, the formula DimmedOverlay composites
+// with) plus the box-local spot layout recorded. The footprint comes
+// from the half-block fallback's own shape, the same way the panes
+// derive it. nil unless the live input carries a loaded avatar with
+// sixel bytes AND the image's cells all land inside the screen: the
+// painter draws exactly where it is told, never clipped, so a slot that
+// reaches past a short terminal's frame would smear pixels over
+// whatever is below. The caller then keeps the half-block avatar, whose
+// text clips with the card.
+func (m *Model) avatarPaint(termW, termH int, l boxLayout, live Live) *imgpkg.SixelPaint {
+	if !drawsSixelAvatar(live) {
+		return nil
+	}
+	fallback := strings.Split(live.Avatar, "\n")
+	originX, originY := overlay.Centered(termW, termH, lipgloss.Width(l.box), lipgloss.Height(l.box))
+	p := &imgpkg.SixelPaint{
+		Key:   live.AvatarSixelKey,
+		Row:   originY + l.avatarRow,
+		Col:   originX + l.avatarCol,
+		Rows:  len(fallback),
+		Cols:  lipgloss.Width(fallback[0]),
+		Bytes: live.AvatarSixel,
+	}
+	if p.Row+p.Rows > termH || p.Col+p.Cols > termW {
+		return nil
+	}
+	return p
 }
 
 // headerName resolves the name shown in the title row: display name,
@@ -125,22 +203,22 @@ func (m *Model) layout(termW, termH int, live Live) boxLayout {
 		innerW = 1
 	}
 
-	bg := styles.Background
-
-	title := lipgloss.NewStyle().
-		Bold(true).
-		Background(bg).
-		Foreground(styles.Primary).
-		Render("Profile")
+	bg := styles.ThemeBackground()
 
 	nameRows := m.nameRows(innerW, live)
 	titleRow := m.titleRow(innerW)
-	statusRows := m.statusRows(innerW, live)
+	statusRows, huddleIdx, huddleIconCol := m.statusRows(innerW, live)
 	detailRows, emailIdx, emailIconCol := m.detailRows(innerW, live)
+	huddleIcon := huddleIconCol >= 0
 
 	footerText := "K / esc / q close"
-	if emailIdx >= 0 {
+	switch {
+	case emailIdx >= 0 && huddleIcon:
+		footerText = "e copy email \u00b7 c huddle link \u00b7 K / esc / q close"
+	case emailIdx >= 0:
 		footerText = copyFooter
+	case huddleIcon:
+		footerText = huddleFooter
 	}
 	footer := lipgloss.NewStyle().
 		Background(bg).
@@ -153,13 +231,14 @@ func (m *Model) layout(termW, termH int, live Live) boxLayout {
 	type section struct {
 		rows    []string
 		details bool
+		status  bool
 	}
 	sections := []section{}
 	if titleRow != "" {
 		sections = append(sections, section{rows: []string{titleRow}})
 	}
 	if len(statusRows) > 0 {
-		sections = append(sections, section{rows: statusRows})
+		sections = append(sections, section{rows: statusRows, status: true})
 	}
 	if len(detailRows) > 0 {
 		sections = append(sections, section{rows: detailRows, details: true})
@@ -187,6 +266,7 @@ func (m *Model) layout(termW, termH int, live Live) boxLayout {
 
 	body := append([]string{}, nameRows...)
 	iconBodyIdx := -1
+	huddleBodyIdx := -1
 	for _, sec := range sections {
 		// Sections are never empty, so the separator is the only
 		// blank row that can precede them; collapse it when the body
@@ -197,27 +277,32 @@ func (m *Model) layout(termW, termH int, live Live) boxLayout {
 		if sec.details && emailIdx >= 0 {
 			iconBodyIdx = len(body) + emailIdx
 		}
+		if sec.status && huddleIdx >= 0 {
+			huddleBodyIdx = len(body) + huddleIdx
+		}
 		body = append(body, sec.rows...)
 	}
 
-	content := title + "\n\n" + strings.Join(body, "\n") + "\n\n" + footer
-	content = messages.ReapplyBgAfterResets(content, messages.BgANSI()+messages.FgANSI())
+	s := messages.ChromeStyles()
+	s.Box = s.Box.Padding(0, 1) // the card's own padding
+	box := chrome.Frame{Title: "Profile", Body: body, Footer: footer}.Render(s, boxW)
 
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(styles.Primary).
-		BorderBackground(bg).
-		Background(bg).
-		Padding(0, 1).
-		Width(boxW).
-		Render(content)
-
-	l := boxLayout{box: box, iconRow: -1}
+	l := boxLayout{box: box, iconRow: -1, huddleRow: -1, avatarRow: -1, avatarCol: -1}
 	if iconBodyIdx >= 0 {
-		// Box rows: top border, title, blank, then the body.
-		l.iconRow = 3 + iconBodyIdx
+		// Box rows: the frame's chrome, then the body.
+		l.iconRow = chrome.BodyTop(s, false) + iconBodyIdx
 		// Box columns: left border, left padding, then the row.
 		l.iconCol = 2 + emailIconCol
+	}
+	if huddleBodyIdx >= 0 && huddleIconCol >= 0 {
+		l.huddleRow = chrome.BodyTop(s, false) + huddleBodyIdx
+		l.huddleCol = 2 + huddleIconCol
+	}
+	if drawsSixelAvatar(live) {
+		// The avatar's sixel image lands on the name row's first cells:
+		// body row 0 (nameRows always puts it there), inner column 0.
+		l.avatarRow = chrome.BodyTop(s, false)
+		l.avatarCol = 2
 	}
 	return l
 }
@@ -226,7 +311,7 @@ func (m *Model) layout(termW, termH int, live Live) boxLayout {
 // pronouns, badges) rows. Always exactly 2 rows so avatar placement
 // stays predictable, mirroring the spec's two-line header.
 func (m *Model) nameRows(innerW int, live Live) []string {
-	bg := styles.Background
+	bg := styles.ThemeBackground()
 	name := m.headerName()
 
 	nameStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.TextPrimary).Bold(true)
@@ -259,9 +344,39 @@ func (m *Model) nameRows(innerW int, live Live) []string {
 
 	rows := []string{row1, row2}
 	if live.Avatar != "" {
-		rows = withAvatar(rows, live.Avatar, bg)
+		avatar := live.Avatar
+		if drawsSixelAvatar(live) {
+			// The painter draws the avatar image over these cells;
+			// blanking them keeps the half-block fallback's pixels out
+			// of the text, the way RenderMessage blanks the panes'.
+			avatar = blankAvatar(live.Avatar, bg)
+		}
+		rows = withAvatar(rows, avatar, bg)
 	}
 	return rows
+}
+
+// drawsSixelAvatar reports whether this frame blanks the avatar's cells
+// for the painter to draw its sixel image into: the avatar is loaded,
+// and its sixel bytes came with it. Blanking needs the footprint and
+// placing needs the image, so both must be present.
+func drawsSixelAvatar(live Live) bool {
+	return live.Avatar != "" && len(live.AvatarSixel) > 0
+}
+
+// blankAvatar returns avatar's own footprint as background-colored
+// blank rows: the cells a sixel avatar is painted over. Line count and
+// width match the half-block render, so withAvatar lays the header out
+// identically either way.
+func blankAvatar(avatar string, bg interface {
+	RGBA() (uint32, uint32, uint32, uint32)
+}) string {
+	lines := strings.Split(avatar, "\n")
+	blank := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", lipgloss.Width(lines[0])))
+	for i := range lines {
+		lines[i] = blank
+	}
+	return strings.Join(lines, "\n")
 }
 
 // line2Text builds the "@handle · pronouns  APP  external  deactivated"
@@ -308,7 +423,7 @@ func (m *Model) titleRow(innerW int) string {
 	if m.state == stateLoading || m.profile.Title == "" {
 		return ""
 	}
-	bg := styles.Background
+	bg := styles.ThemeBackground()
 	return lipgloss.NewStyle().Background(bg).Foreground(styles.TextPrimary).
 		Render(padLeftTo(fit(m.profile.Title, innerW), innerW))
 }
@@ -316,15 +431,35 @@ func (m *Model) titleRow(innerW int) string {
 // statusRows renders the custom-status/DND/huddle block, one line per
 // active facet (Slack's own ordering: huddle, then status, then DND),
 // "" rows omitted and the whole block omitted when nothing applies.
-func (m *Model) statusRows(innerW int, live Live) []string {
+// huddleIdx is the index of the huddle row in rows, -1 when there is
+// none, and huddleIconCol the inner-row column a 📋 on it starts at,
+// -1 when the huddle row has no icon — which is whenever the loaded
+// profile did not name the huddle's channel, the case a copy of the
+// huddle link cannot be built for.
+func (m *Model) statusRows(innerW int, live Live) (rows []string, huddleIdx, huddleIconCol int) {
 	st := live.Status
 	now := live.Now
-	bg := styles.Background
+	bg := styles.ThemeBackground()
 	style := lipgloss.NewStyle().Background(bg).Foreground(styles.TextPrimary)
 
-	var rows []string
+	huddleIdx = -1
+	huddleIconCol = -1
 	if st.InHuddle(now) {
-		rows = append(rows, style.Render(padLeftTo(fit(peerstatus.HuddleGlyph+" In a huddle", innerW), innerW)))
+		huddleIdx = len(rows)
+		line := peerstatus.HuddleGlyph + " In a huddle"
+		if m.state == stateLoaded && m.profile.HuddleChannelID != "" {
+			head := fit(line, innerW-1-drawnWidth(CopyIcon))
+			if head != "" {
+				pad := strings.Repeat(" ", max(0, innerW-drawnWidth(head)-1-drawnWidth(CopyIcon)))
+				huddleIconCol = drawnWidth(head) + 1
+				rows = append(rows, style.Render(head+" "+CopyIcon+pad))
+			} else {
+				// Too narrow for the icon: plain row, nothing to click.
+				rows = append(rows, style.Render(padLeftTo(fit(line, innerW), innerW)))
+			}
+		} else {
+			rows = append(rows, style.Render(padLeftTo(fit(line, innerW), innerW)))
+		}
 	}
 	if st.HasStatus(now) {
 		line := strings.TrimSpace(st.StatusGlyph(now) + " " + st.Text)
@@ -333,11 +468,11 @@ func (m *Model) statusRows(innerW int, live Live) []string {
 	if st.InDND(now) {
 		line := peerstatus.DNDGlyph + " Do not disturb"
 		if !st.DNDEnd.IsZero() {
-			line += " until " + st.DNDEnd.In(now.Location()).Format("3:04 PM")
+			line += " until " + st.DNDEnd.In(now.Location()).Format(messages.TimestampLayout())
 		}
 		rows = append(rows, style.Render(padLeftTo(fit(line, innerW), innerW)))
 	}
-	return rows
+	return rows, huddleIdx, huddleIconCol
 }
 
 // detailRows renders local time, email and phone, one row per non-empty
@@ -346,7 +481,7 @@ func (m *Model) statusRows(innerW int, live Live) []string {
 // copy icon starts at; emailIdx is -1 otherwise. The email is truncated
 // first, so the icon always fits.
 func (m *Model) detailRows(innerW int, live Live) (rows []string, emailIdx, iconCol int) {
-	bg := styles.Background
+	bg := styles.ThemeBackground()
 	valueStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.TextPrimary)
 	mutedStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.TextMuted)
 

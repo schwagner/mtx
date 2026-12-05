@@ -20,7 +20,7 @@ func vimApp(t *testing.T) *App {
 }
 
 // typeKeys feeds keys through handleKey; "<esc>" and "<cr>" are special.
-func typeKeys(a *App, keys ...string) tea.Cmd {
+func vimTypeKeys(a *App, keys ...string) tea.Cmd {
 	var cmd tea.Cmd
 	for _, k := range keys {
 		switch k {
@@ -42,19 +42,19 @@ func TestComposeNormal_EscKeepsComposerAndEditsWithVi(t *testing.T) {
 	a.compose.SetValue("one\ntwo\nthree")
 	a.compose.MoveCursorToEnd()
 
-	typeKeys(a, "<esc>")
+	vimTypeKeys(a, "<esc>")
 	if a.mode != ModeComposeNormal {
 		t.Fatalf("Esc with text: mode = %v, want COMPOSE", a.mode)
 	}
-	typeKeys(a, "k", "dd")
+	vimTypeKeys(a, "k", "dd")
 	if got := a.compose.Value(); got != "one\nthree" {
 		t.Fatalf("after kdd: %q, want %q", got, "one\nthree")
 	}
-	typeKeys(a, "u")
+	vimTypeKeys(a, "u")
 	if got := a.compose.Value(); got != "one\ntwo\nthree" {
 		t.Fatalf("after u: %q", got)
 	}
-	typeKeys(a, "<esc>")
+	vimTypeKeys(a, "<esc>")
 	if a.mode != ModeNormal {
 		t.Fatalf("second Esc: mode = %v, want NORMAL", a.mode)
 	}
@@ -62,7 +62,7 @@ func TestComposeNormal_EscKeepsComposerAndEditsWithVi(t *testing.T) {
 
 func TestComposeNormal_EscOnEmptyComposerLeaves(t *testing.T) {
 	a := vimApp(t)
-	typeKeys(a, "<esc>")
+	vimTypeKeys(a, "<esc>")
 	if a.mode != ModeNormal {
 		t.Fatalf("Esc on empty composer: mode = %v, want NORMAL", a.mode)
 	}
@@ -70,7 +70,7 @@ func TestComposeNormal_EscOnEmptyComposerLeaves(t *testing.T) {
 
 func TestComposeNormal_OffKeepsSlkEsc(t *testing.T) {
 	a := newTestApp(t, insertOpts()...)
-	typeKeys(a, "i", "hello", "<esc>")
+	vimTypeKeys(a, "i", "hello", "<esc>")
 	if a.mode != ModeNormal {
 		t.Fatalf("vim_mode off: mode = %v, want NORMAL", a.mode)
 	}
@@ -78,11 +78,11 @@ func TestComposeNormal_OffKeepsSlkEsc(t *testing.T) {
 
 func TestComposeNormal_InsertCommandsReturnToInsert(t *testing.T) {
 	a := vimApp(t)
-	typeKeys(a, "foo bar", "<esc>", "0", "cw")
+	vimTypeKeys(a, "foo bar", "<esc>", "0", "cw")
 	if a.mode != ModeInsert {
 		t.Fatalf("cw: mode = %v, want INSERT", a.mode)
 	}
-	typeKeys(a, "baz", "<esc>")
+	vimTypeKeys(a, "baz", "<esc>")
 	if got := a.compose.Value(); got != "baz bar" {
 		t.Fatalf("cw + baz = %q, want %q", got, "baz bar")
 	}
@@ -93,11 +93,11 @@ func TestComposeNormal_InsertCommandsReturnToInsert(t *testing.T) {
 
 func TestComposeNormal_PendingEscCancelsCommandOnly(t *testing.T) {
 	a := vimApp(t)
-	typeKeys(a, "abc", "<esc>", "d", "<esc>")
+	vimTypeKeys(a, "abc", "<esc>", "d", "<esc>")
 	if a.mode != ModeComposeNormal {
 		t.Fatalf("Esc after d: mode = %v, want COMPOSE (cancels the operator)", a.mode)
 	}
-	typeKeys(a, "x")
+	vimTypeKeys(a, "x")
 	if got := a.compose.Value(); got != "ab" {
 		t.Fatalf("x after cancelled d = %q, want ab", got)
 	}
@@ -105,7 +105,7 @@ func TestComposeNormal_PendingEscCancelsCommandOnly(t *testing.T) {
 
 func TestComposeNormal_EnterSends(t *testing.T) {
 	a := vimApp(t)
-	cmd := typeKeys(a, "hello", "<esc>", "<cr>")
+	cmd := vimTypeKeys(a, "hello", "<esc>", "<cr>")
 	if cmd == nil {
 		t.Fatal("Enter: cmd = nil, want a send")
 	}
@@ -123,11 +123,11 @@ func TestComposeNormal_EditEscStopsInNormalThenCancels(t *testing.T) {
 	beginEdit(a, PanelMessages, "stashed draft")(t, a)
 	a.compose.SetValue("edited text")
 
-	typeKeys(a, "<esc>")
+	vimTypeKeys(a, "<esc>")
 	if a.mode != ModeComposeNormal || !a.editing.IsActive() {
 		t.Fatalf("first Esc: mode %v, editing %v; want COMPOSE, still editing", a.mode, a.editing.IsActive())
 	}
-	typeKeys(a, "<esc>")
+	vimTypeKeys(a, "<esc>")
 	if a.editing.IsActive() || a.mode != ModeNormal {
 		t.Fatalf("second Esc: mode %v, editing %v; want NORMAL, edit cancelled", a.mode, a.editing.IsActive())
 	}
@@ -142,7 +142,7 @@ func TestComposeNormal_TargetsThreadComposer(t *testing.T) {
 	a.threadVisible = true
 	_ = a.threadCompose.Focus()
 	a.compose.SetValue("channel")
-	typeKeys(a, "reply", "<esc>", "x")
+	vimTypeKeys(a, "reply", "<esc>", "x")
 	if got := a.threadCompose.Value(); got != "repl" {
 		t.Fatalf("thread compose = %q, want repl", got)
 	}
@@ -153,7 +153,7 @@ func TestComposeNormal_TargetsThreadComposer(t *testing.T) {
 
 func TestComposeNormal_ViewKeepsComposerFocused(t *testing.T) {
 	a := vimApp(t)
-	typeKeys(a, "abc", "<esc>")
+	vimTypeKeys(a, "abc", "<esc>")
 	if !a.mode.composing() {
 		t.Fatal("ModeComposeNormal must count as composing for the views")
 	}

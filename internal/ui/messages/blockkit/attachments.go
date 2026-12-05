@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	imgpkg "github.com/schwagner/mtx/internal/image"
+	"github.com/schwagner/mtx/internal/ui/styles"
 )
 
 // stripeGlyph is the leading character on every line inside the
@@ -140,7 +142,7 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 		if perf != nil {
 			t0 = time.Now()
 		}
-		nested = Render(a.Blocks, ctx, contentW)
+		nested = render(a.Blocks, ctx, contentW, nil)
 		nestedRowStartInBody = len(body)
 		body = append(body, nested.Lines...)
 		if nested.Interactive {
@@ -156,13 +158,18 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 	// is configured or the protocol is off.
 	// TODO(blockkit): render thumb_url alongside text via joinSideBySide.
 	var imageHitInBody *HitRect
+	// Sixel rows from the image_url path, keyed relative to body;
+	// merged into out.SixelRows after the stripe loop, where the
+	// body-to-out.Lines row offset is known (same translation the hit
+	// below gets).
+	var bodySxl map[int]SixelEntry
 	if a.ImageURL != "" {
 		var t0 time.Time
 		if perf != nil {
 			t0 = time.Now()
 		}
 		if ctx.Fetcher == nil || ctx.Protocol == imgpkg.ProtoOff {
-			body = append(body, renderImageFallback(a.ImageURL))
+			body = append(body, renderImageFallback(a.ImageURL, contentW))
 		} else {
 			target := computeBlockImageTarget(ImageBlock{URL: a.ImageURL}, ctx, contentW)
 			if target.X > 0 && target.Y > 0 {
@@ -171,25 +178,29 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 				if ok {
 					body = append(body, lines...)
 					out.Flushes = append(out.Flushes, flushes...)
-					if sxl != nil {
-						if out.SixelRows == nil {
-							out.SixelRows = map[int]SixelEntry{}
-						}
-						for k, v := range sxl {
-							out.SixelRows[k] = v
-						}
-					}
+					bodySxl = sxl
 					h := hit
 					imageHitInBody = &h
 				} else {
-					body = append(body, renderImageFallback(a.ImageURL))
+					body = append(body, imageFallback(ctx, a.ImageURL, contentW))
 				}
 			} else {
-				body = append(body, renderImageFallback(a.ImageURL))
+				body = append(body, renderImageFallback(a.ImageURL, contentW))
 			}
 		}
 		if perf != nil {
 			perf.imageTotal += time.Since(t0)
+		}
+	}
+	// Buttons from the legacy `actions` array, after any image and
+	// before the footer. Drawn by the Block Kit actions renderer so both
+	// kinds of button look the same.
+	if len(a.Actions) > 0 {
+		var acts RenderResult
+		appendActions(&acts, legacyActionsBlock(a.Actions), ctx, contentW, false)
+		body = append(body, acts.Lines...)
+		if acts.Interactive {
+			out.Interactive = true
 		}
 	}
 	// Footer.
@@ -221,7 +232,8 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 	if perf != nil {
 		stripeT0 = time.Now()
 	}
-	stripe := stripeStyle.Render(stripeGlyph) + " "
+	// The stripe's reset clears the text colour too: start the body in it.
+	stripe := stripeStyle.Render(stripeGlyph) + " " + ansi.Style{}.ForegroundColor(styles.TextPrimary).String()
 	startRow := len(out.Lines)
 	for _, line := range body {
 		out.Lines = append(out.Lines, stripe+line)
@@ -231,13 +243,27 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 	}
 
 	// Adjust the image hit so its rows are absolute within out.Lines
-	// and its cols account for the stripe-prefix offset.
+	// and its cols account for the stripe-prefix offset. The image's
+	// sixel rows get the same translation: fetchOrPlaceholder keys
+	// them relative to body, and out.Lines carries the pretext rows
+	// above the body. The fallback rows stay bare - Col alone says
+	// where the image sits, and every place that splices a fallback
+	// grafts it at Col over the row's own stripe - so the painted
+	// image, its click target and its fallback all land inside the
+	// striped body.
 	if imageHitInBody != nil {
 		imageHitInBody.RowStart += startRow
 		imageHitInBody.RowEnd += startRow
 		imageHitInBody.ColStart += stripeCol
 		imageHitInBody.ColEnd += stripeCol
 		out.Hits = append(out.Hits, *imageHitInBody)
+	}
+	for k, v := range bodySxl {
+		if out.SixelRows == nil {
+			out.SixelRows = map[int]SixelEntry{}
+		}
+		v.Col += stripeCol
+		out.SixelRows[k+startRow] = v
 	}
 
 	// Merge nested-block image artifacts. Sub-render coordinates are
@@ -251,6 +277,7 @@ func appendLegacyAttachment(out *RenderResult, a LegacyAttachment, ctx Context, 
 			if out.SixelRows == nil {
 				out.SixelRows = map[int]SixelEntry{}
 			}
+			v.Col += stripeCol
 			out.SixelRows[k+rowOffset] = v
 		}
 		for _, h := range nested.Hits {
@@ -286,6 +313,21 @@ func renderLegacyFields(fields []LegacyField, ctx Context, width int) []string {
 		i++
 	}
 	return out
+}
+
+// legacyActionsBlock adapts legacy attachment actions to the Block Kit
+// actions block appendActions draws. A legacy "select" draws as a
+// static select labelled with its text.
+func legacyActionsBlock(actions []LegacyAction) ActionsBlock {
+	b := ActionsBlock{Elements: make([]ActionElement, 0, len(actions))}
+	for _, a := range actions {
+		kind := "button"
+		if a.Type == "select" {
+			kind = "static_select"
+		}
+		b.Elements = append(b.Elements, ActionElement{Kind: kind, Label: a.Text})
+	}
+	return b
 }
 
 // renderLegacyField renders a single attachment field's title +

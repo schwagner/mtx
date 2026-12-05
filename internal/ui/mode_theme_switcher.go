@@ -4,19 +4,17 @@
 //
 // Forwards normalised keys to the theme-switcher overlay. On a
 // result:
-//   - Applies the theme immediately via styles.Apply.
-//   - Invalidates the render caches of messagepane / threadPanel /
-//     sidebar so they rebuild with the new theme colors on the
-//     next View.
-//   - Refreshes compose / threadCompose textarea styles.
+//   - Applies the theme immediately via App.applyTheme (theme.go), which
+//     invalidates the render caches of messagepane / threadPanel /
+//     sidebar and refreshes the components holding style snapshots
+//     (compose / threadCompose, the confirm prompt).
 //   - Forwards to themeSaveFn for persistence (per-workspace vs
-//     global is encoded in result.Scope).
+//     global is encoded in result.Scope; a per-workspace save names
+//     the workspace on screen).
 package ui
 
 import (
 	tea "charm.land/bubbletea/v2"
-
-	"github.com/schwagner/mtx/internal/ui/styles"
 )
 
 func handleThemeSwitcherMode(a *App, msg tea.KeyMsg) tea.Cmd {
@@ -38,18 +36,12 @@ func handleThemeSwitcherMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if result != nil {
 		a.themeSwitcher.Close()
 		a.SetMode(ModeNormal)
-		// Apply theme immediately.
-		styles.Apply(result.Name, a.themeOverrides)
-		// Invalidate render caches so they rebuild with new theme colors.
-		a.invalidateAllWinModelCaches()
-		a.threadPanel.InvalidateCache()
-		a.sidebar.InvalidateCache()
-		// Refresh compose textarea styles for new theme.
-		a.compose.RefreshStyles()
-		a.threadCompose.RefreshStyles()
-		// Save selection.
+		a.applyTheme(result.Name)
+		// Save selection, after any save a cycle left pending, so
+		// this one is the last write.
+		a.SavePendingTheme()
 		if a.settings != nil {
-			a.settings.SaveTheme(result.Name, result.Scope)
+			a.settings.SaveTheme(a.activeTeamID, result.Name, result.Scope)
 		}
 		return nil
 	}

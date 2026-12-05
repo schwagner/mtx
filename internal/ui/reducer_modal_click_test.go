@@ -48,9 +48,9 @@ func TestModalClick_OnRowActivates(t *testing.T) {
 	app := openChannelFinder(t)
 	startX, startY := channelFinderOrigin(app)
 
-	// Row offset 2 from the first list row. NewApp pins a synthetic
-	// "Threads" row at the top, so offset 0=Threads, 1=C1, 2=C2.
-	clickY := startY + 5 + 2
+	// Row offset 3 from the first list row. NewApp pins Threads and
+	// Drafts at the top, so offset 0=Threads, 1=Drafts, 2=C1, 3=C2.
+	clickY := startY + 5 + 3
 	clickX := startX + 3
 
 	cmd := reduceMouseClick(app, tea.MouseClickMsg{Button: tea.MouseLeft, X: clickX, Y: clickY})
@@ -63,7 +63,7 @@ func TestModalClick_OnRowActivates(t *testing.T) {
 		t.Fatalf("expected ChannelSelectedMsg, got %T", msg)
 	}
 	if sel.ID != "C2" {
-		t.Errorf("clicked second row, selected ID = %q, want C2", sel.ID)
+		t.Errorf("clicked C2's row, selected ID = %q, want C2", sel.ID)
 	}
 	if app.channelFinder.IsVisible() {
 		t.Error("finder should close after activating a row")
@@ -86,6 +86,44 @@ func TestModalClick_OutsideDismisses(t *testing.T) {
 	}
 	if app.mode != ModeNormal {
 		t.Errorf("mode = %v after outside click, want ModeNormal", app.mode)
+	}
+}
+
+// TestModalClick_OutsideDismissesFilteringWorkspaceFinder: with
+// workspace_picker_vim_keys, Esc while filtering only clears the filter,
+// but one outside click still closes :ws, and, like a keyboard close,
+// rechecks an action dialog that queued while it was open.
+func TestModalClick_OutsideDismissesFilteringWorkspaceFinder(t *testing.T) {
+	app := newTestApp(t, workspaceFinderOpts()...)
+	app.SetWorkspacePickerVimKeys(true)
+	app.enterCommandMode()
+	typeCommand(app, "ws")
+	_ = handleCommandMode(app, tea.KeyPressMsg{Code: tea.KeyEnter})
+	for _, r := range "/be" {
+		_ = dispatchModeKey(app, keyPress(r))
+	}
+	if !app.workspaceFinder.IsVisible() || app.mode != ModeWorkspaceFinder {
+		t.Fatalf("precondition: finder visible = %v, mode = %v", app.workspaceFinder.IsVisible(), app.mode)
+	}
+
+	app.actionQueue = []actionPromptRef{{channelID: "C1", ts: "1.000"}} // arrived while :ws was open
+
+	cmd := reduceMouseClick(app, tea.MouseClickMsg{Button: tea.MouseLeft, X: 0, Y: 0})
+
+	if app.workspaceFinder.IsVisible() {
+		t.Error("finder should be dismissed by one outside click while filtering")
+	}
+	if app.mode != ModeNormal {
+		t.Errorf("mode = %v after outside click, want ModeNormal", app.mode)
+	}
+	rechecked := false
+	for _, msg := range drainSkippingTimers(cmd) {
+		if _, ok := msg.(actionPromptRecheckMsg); ok {
+			rechecked = true
+		}
+	}
+	if !rechecked {
+		t.Error("closing :ws by an outside click should recheck the waiting action dialog")
 	}
 }
 

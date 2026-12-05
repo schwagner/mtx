@@ -46,7 +46,7 @@ func normalMessages() []messages.MessageItem {
 	}
 	msgs[4].Attachments = []messages.Attachment{
 		{Kind: "file", Name: "report.pdf", DownloadURL: "https://files/report.pdf", Size: 2048},
-		{Kind: "image", Name: "pic.png", FileID: "F1"},
+		{Kind: "image", Name: "pic.png", FileID: "F1", Thumbs: []messages.ThumbSpec{{URL: "https://files/pic-720.png", W: 720, H: 720}}},
 	}
 	return msgs
 }
@@ -85,20 +85,33 @@ func normalOpts() []testOpt {
 //
 // Section is set explicitly on every item: the staleness filter in
 // rebuildFilter (sidebar/model.go:985) exempts sectioned items
-// outright (staleness.go:49-51), so the walk order is the input order
+// outright (staleness.go:49-51), so the walk order is alphabetical
 // and cannot drift with the clock.
 func unreadOpts() []testOpt {
 	return []testOpt{
 		withChannels(
 			sidebar.ChannelItem{ID: "C1", Name: "general", Type: "channel", Section: "Eng"},
-			sidebar.ChannelItem{ID: "C2", Name: "random", Type: "channel", Section: "Eng"},
+			sidebar.ChannelItem{ID: "C2", Name: "ops", Type: "channel", Section: "Eng"},
 			sidebar.ChannelItem{ID: "C3", Name: "design", Type: "channel", Section: "Eng"},
-			sidebar.ChannelItem{ID: "C4", Name: "ops", Type: "channel", Section: "Eng"},
+			sidebar.ChannelItem{ID: "C4", Name: "random", Type: "channel", Section: "Eng"},
 		),
 		withMessages(normalMessages()...),
 		withActiveChannel("C1"),
 		withRender(),
 	}
+}
+
+// seedMentions makes C2 plain unread and gives C3 and C4 a mention
+// badge, so z/Z have a plain unread to skip on the way forward.
+func seedMentions(t *testing.T, a *App) {
+	t.Helper()
+	a.setReadStateReaderForTest(func() map[string]core.ReadState {
+		return map[string]core.ReadState{
+			"C2": {HasUnread: true},
+			"C3": {HasUnread: true, MentionCount: 1},
+			"C4": {HasUnread: true, MentionCount: 1},
+		}
+	})
 }
 
 // seedUnreads marks C2 and C4 (the active channel's forward and
@@ -111,7 +124,7 @@ func unreadOpts() []testOpt {
 // SetReadStateReader does not rebuild the sidebar's filtered list
 // (sidebar/model.go:301-305), which is fine here: unreadOpts' items are
 // sectioned, so the list built at SetChannels time already contains all
-// four in input order.
+// four in alphabetical order.
 func seedUnreads(t *testing.T, a *App) {
 	t.Helper()
 	a.setReadStateReaderForTest(func() map[string]core.ReadState {
@@ -229,9 +242,10 @@ func seedActiveSearch(t *testing.T, a *App) {
 
 // TestNormalModeKeys characterizes handleNormalMode (mode_normal.go:39).
 //
-// One row per `case key.Matches(...)` arm (49 of them) plus the three
-// early guards ahead of the switch and the numeric workspace-switch
-// default arm. Rows record CURRENT behaviour; where that behaviour
+// One row per `case key.Matches(...)` arm plus the three early guards
+// ahead of the switch and the numeric workspace-switch default arm. The
+// exceptions are the ThemeNext / ThemePrev arms (alt+y / alt+shift+y):
+// TestThemeCycleKeys (theme_test.go) has their rows. Rows record CURRENT behaviour; where that behaviour
 // looks wrong the row carries a `// BUG?:` and still asserts reality.
 //
 // Reachability note, which the runner's doc comment spells out in
@@ -319,7 +333,7 @@ func TestNormalModeKeys(t *testing.T) {
 			// above. `right` moves the reaction cursor; in the normal
 			// switch `right` would be FocusNext instead, so the
 			// focusedPanel assertion is what proves the guard ran.
-			name: "right in thread reaction-nav is routed to handleThreadReactionNav, not the Right arm",
+			name: "right in thread reaction-nav is routed to handleReactionNav, not the Right arm",
 			opts: normalOpts(),
 			setup: func(t *testing.T, a *App) {
 				focusThreadPanel(t, a)
@@ -370,6 +384,41 @@ func TestNormalModeKeys(t *testing.T) {
 			name: "i with the thread panel focused focuses the thread compose",
 			opts: normalOpts(),
 			setup: func(t *testing.T, a *App) {
+				focusThreadPanel(t, a)
+			},
+			key:      keyPress('i'),
+			wantMode: ModeInsert,
+			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
+				if a.focusedPanel != PanelThread {
+					t.Errorf("focusedPanel = %v, want PanelThread", a.focusedPanel)
+				}
+				if cmd == nil {
+					t.Error("cmd = nil, want threadCompose.Focus()'s cmd")
+				}
+			},
+		},
+		{
+			name: "i on a channel with compose disabled toasts instead of entering insert mode",
+			opts: normalOpts(),
+			setup: func(t *testing.T, a *App) {
+				a.composeDisabled = true
+			},
+			key:      keyPress('i'),
+			wantMode: ModeNormal,
+			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
+				if got := statusbarText(a); !strings.Contains(got, "You can't send messages to this app") {
+					t.Errorf("statusbar = %q, want the compose-disabled toast", got)
+				}
+			},
+		},
+		{
+			// composeDisabled reflects the active channel, not the
+			// thread panel -- a thread reply targets a possibly
+			// different channel's thread and must not be blocked.
+			name: "i on a channel with compose disabled still opens the thread compose",
+			opts: normalOpts(),
+			setup: func(t *testing.T, a *App) {
+				a.composeDisabled = true
 				focusThreadPanel(t, a)
 			},
 			key:      keyPress('i'),
@@ -853,6 +902,7 @@ func TestNormalModeKeys(t *testing.T) {
 			name: "j moves the sidebar cursor down",
 			opts: normalOpts(),
 			setup: func(t *testing.T, a *App) {
+				a.sidebar.ToggleCollapse("Channels") // expand: rows below C1
 				a.sidebar.SelectByID("C1")
 				if got := a.sidebar.SelectedID(); got != "C1" {
 					t.Fatalf("precondition: sidebar SelectedID = %q, want %q", got, "C1")
@@ -1259,8 +1309,9 @@ func TestNormalModeKeys(t *testing.T) {
 		},
 
 		// -------------------------------------------------------------
-		// Arms 29 & 30: ThemeSwitcher / ThemeSwitcherGlobal
-		// (mode_normal.go:215, :222)
+		// Arms 29 & 30: ThemeSwitcher / ThemeSwitcherGlobal. The
+		// ThemeNext / ThemePrev arms that follow them in
+		// handleNormalMode are in TestThemeCycleKeys (theme_test.go).
 		// -------------------------------------------------------------
 		{
 			name:     "ctrl+y opens the theme switcher scoped to the workspace",
@@ -1885,7 +1936,7 @@ func TestNormalModeKeys(t *testing.T) {
 				if !ok {
 					t.Fatalf("cmd() = %#v, want ChannelSelectedMsg", cmd())
 				}
-				want := ChannelSelectedMsg{ID: "C2", Name: "random", Type: "channel"}
+				want := ChannelSelectedMsg{ID: "C2", Name: "ops", Type: "channel"}
 				if msg != want {
 					t.Errorf("cmd() = %+v, want %+v", msg, want)
 				}
@@ -1910,12 +1961,68 @@ func TestNormalModeKeys(t *testing.T) {
 				if !ok {
 					t.Fatalf("cmd() = %#v, want ChannelSelectedMsg", cmd())
 				}
-				want := ChannelSelectedMsg{ID: "C4", Name: "ops", Type: "channel"}
+				want := ChannelSelectedMsg{ID: "C4", Name: "random", Type: "channel"}
 				if msg != want {
 					t.Errorf("cmd() = %+v, want %+v", msg, want)
 				}
 				if got := a.sidebar.SelectedID(); got != "C4" {
 					t.Errorf("sidebar SelectedID = %q, want %q", got, "C4")
+				}
+			},
+		},
+		{
+			// The walk is alphabetical: design (C3), general (C1),
+			// ops (C2), random (C4). C2 is plain unread, so z must skip
+			// it and land on C4.
+			name:     "z opens the next channel with mentions, skipping plain unreads",
+			opts:     unreadOpts(),
+			setup:    seedMentions,
+			key:      keyPress('z'),
+			wantMode: ModeNormal,
+			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
+				if cmd == nil {
+					t.Fatal("cmd = nil, want a ChannelSelectedMsg cmd")
+				}
+				want := ChannelSelectedMsg{ID: "C4", Name: "random", Type: "channel"}
+				if msg := cmd(); msg != want {
+					t.Errorf("cmd() = %+v, want %+v", msg, want)
+				}
+				if got := a.sidebar.SelectedID(); got != "C4" {
+					t.Errorf("sidebar SelectedID = %q, want %q", got, "C4")
+				}
+			},
+		},
+		{
+			name:     "Z opens the previous channel with mentions",
+			opts:     unreadOpts(),
+			setup:    seedMentions,
+			key:      keyPress('Z'),
+			wantMode: ModeNormal,
+			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
+				if cmd == nil {
+					t.Fatal("cmd = nil, want a ChannelSelectedMsg cmd")
+				}
+				want := ChannelSelectedMsg{ID: "C3", Name: "design", Type: "channel"}
+				if msg := cmd(); msg != want {
+					t.Errorf("cmd() = %+v, want %+v", msg, want)
+				}
+			},
+		},
+		{
+			name:     "z with no mentions toasts",
+			opts:     unreadOpts(),
+			setup:    seedUnreads,
+			key:      keyPress('z'),
+			wantMode: ModeNormal,
+			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
+				if got := statusbarText(a); !strings.Contains(got, "No other channels with mentions") {
+					t.Errorf("statusbar = %q, want the no-mentions toast", got)
+				}
+				if cmd == nil {
+					t.Error("cmd = nil, want the toast-clear tick")
+				}
+				if got := a.sidebar.SelectedID(); got == "C2" || got == "C4" {
+					t.Errorf("sidebar moved to %q, want no jump without mentions", got)
 				}
 			},
 		},
@@ -2236,7 +2343,7 @@ func TestNormalModeKeys(t *testing.T) {
 			name:     "an unbound printable key is inert",
 			opts:     normalOpts(),
 			setup:    focusMessages,
-			key:      keyPress('z'),
+			key:      keyPress('X'),
 			wantMode: ModeNormal,
 			assert: func(t *testing.T, a *App, cmd tea.Cmd) {
 				if got := a.messagepane.SelectedIndex(); got != 4 {
@@ -2393,7 +2500,7 @@ func navForwardCase(name string, r rune) keyCase {
 		opts: append(normalOpts(), withActiveTeam("T1"), navLookupOpt()),
 		setup: func(t *testing.T, a *App) {
 			seedNavHistory(t, a)
-			if _, _, _, ok := a.navHistory.Walk("T1", -1, a.channels.Lookup); !ok {
+			if _, ok := a.navHistory.Walk("T1", -1, a.channels.Lookup); !ok {
 				t.Fatal("precondition: could not step back before stepping forward")
 			}
 		},
@@ -2418,8 +2525,8 @@ func navForwardCase(name string, r rune) keyCase {
 // C2 so one step back lands on C1.
 func seedNavHistory(t *testing.T, a *App) {
 	t.Helper()
-	a.navHistory.Push("T1", "C1")
-	a.navHistory.Push("T1", "C2")
+	a.navHistory.Push("T1", Location{TeamID: "T1", ChannelID: "C1"})
+	a.navHistory.Push("T1", Location{TeamID: "T1", ChannelID: "C2"})
 	stack := a.navHistory.Stack("T1")
 	if stack == nil {
 		t.Fatal("precondition: nav stack was not created")
@@ -2427,5 +2534,36 @@ func seedNavHistory(t *testing.T, a *App) {
 	if len(stack.entries) != 2 || stack.cursor != 1 {
 		t.Fatalf("precondition: nav stack = %v cursor=%d, want [C1 C2] cursor=1",
 			stack.entries, stack.cursor)
+	}
+}
+
+// TestChord_GGActivityViewJumpsToTop pins the Activity-view arm of the
+// `gg` chord (https://github.com/schwagner/mtx/issues/421): handleGoToBottom
+// routed G at the activity view, but handleGoToTop had no ViewActivity
+// case, so gg — which works everywhere else — was inert in the Activity
+// feed and the only way back to the newest row was scrolling by hand.
+func TestChord_GGActivityViewJumpsToTop(t *testing.T) {
+	a := newTestApp(t, withSize(120, 30), withActiveTeam("T1"), withView(ViewActivity))
+	a.Update(ActivityViewActivatedMsg{})
+	a.Update(ActivityListLoadedMsg{TeamID: "T1", Items: []core.ActivityItem{
+		{Key: "k1", Type: "message_reaction", ChannelID: "C1", TS: "1.1"},
+		{Key: "k2", Type: "message_reaction", ChannelID: "C1", TS: "2.2"},
+		{Key: "k3", Type: "message_reaction", ChannelID: "C1", TS: "3.3"},
+	}})
+
+	// G lands on the last (oldest) row — the working half of the pair.
+	_ = dispatchModeKey(a, keyPress('G'))
+	if got := a.activityView.SelectedIndex(); got != 2 {
+		t.Fatalf("selected index after G = %d, want 2: precondition failed, G did not reach the activity view", got)
+	}
+
+	// gg must mirror it back to the first (newest) row.
+	_ = dispatchModeKey(a, keyPress('g'))
+	_ = dispatchModeKey(a, keyPress('g'))
+	if a.pendingTop {
+		t.Error("pendingTop still armed after the chord completed")
+	}
+	if got := a.activityView.SelectedIndex(); got != 0 {
+		t.Errorf("selected index after gg = %d, want 0", got)
 	}
 }

@@ -1,6 +1,7 @@
 package blockkit
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/slack-go/slack"
@@ -166,11 +167,39 @@ func TestParseActionsBlock(t *testing.T) {
 		slack.NewTextBlockObject("plain_text", "Click", false, false))
 	in := slack.Blocks{BlockSet: []slack.Block{slack.NewActionBlock("act", btn)}}
 	ab := Parse(in)[0].(ActionsBlock)
+	if ab.BlockID != "act" {
+		t.Errorf("BlockID = %q, want act", ab.BlockID)
+	}
 	if len(ab.Elements) != 1 {
 		t.Fatalf("Elements len = %d, want 1", len(ab.Elements))
 	}
-	if ab.Elements[0].Kind != "button" || ab.Elements[0].Label != "Click" {
-		t.Errorf("got %+v", ab.Elements[0])
+	el := ab.Elements[0]
+	if el.Kind != "button" || el.Label != "Click" || el.ActionID != "a" || el.Value != "v" {
+		t.Errorf("got %+v", el)
+	}
+	if ab.BlockID != "act" || ab.Elements[0].ActionID != "a" || ab.Elements[0].Value != "v" {
+		t.Errorf("identity = block %q action %q value %q, want act/a/v",
+			ab.BlockID, ab.Elements[0].ActionID, ab.Elements[0].Value)
+	}
+}
+
+func TestParseInputBlock(t *testing.T) {
+	el := slack.NewPlainTextInputBlockElement(
+		slack.NewTextBlockObject("plain_text", "Say why", false, false), "justification")
+	el.InitialValue = "security bugs"
+	label := slack.NewTextBlockObject("plain_text", "Justification", false, false)
+	hint := slack.NewTextBlockObject("plain_text", "Optional suggestions only", false, false)
+	in := slack.Blocks{BlockSet: []slack.Block{slack.NewInputBlock("b1", label, hint, el)}}
+
+	ib, ok := Parse(in)[0].(InputBlock)
+	if !ok {
+		t.Fatalf("got %T, want InputBlock", Parse(in)[0])
+	}
+	if ib.BlockID != "b1" || ib.Label != "Justification" || ib.Hint != "Optional suggestions only" {
+		t.Errorf("input = %+v, want the label, hint and id", ib)
+	}
+	if ib.Placeholder != "Say why" || ib.Value != "security bugs" || ib.ElementKind != "plain_text_input" {
+		t.Errorf("element = %+v, want the plain-text input's value and placeholder", ib)
 	}
 }
 
@@ -280,6 +309,33 @@ func TestParseAttachmentTimestampParsesUnixSeconds(t *testing.T) {
 	}
 }
 
+// TestParseAttachmentSharedMessageSource covers Slack's "Share
+// message" / forward shape: the shared message's permalink is only
+// in the attachment's from_url (the outer text carries no link), and
+// `o` needs it to jump to the original.
+func TestParseAttachmentSharedMessageSource(t *testing.T) {
+	in := []slack.Attachment{{
+		FromURL:    "https://myteam.slack.com/archives/C054JFCBN69/p1779284733270139",
+		AuthorName: "Jenny Leyva",
+	}}
+	a := ParseAttachments(in)[0]
+	if a.FromURL != "https://myteam.slack.com/archives/C054JFCBN69/p1779284733270139" {
+		t.Errorf("FromURL = %q", a.FromURL)
+	}
+	if a.AuthorName != "Jenny Leyva" {
+		t.Errorf("AuthorName = %q", a.AuthorName)
+	}
+}
+
+// TestParseAttachmentOriginalURL: some unfurls carry original_url
+// instead of from_url; either makes the preview removable.
+func TestParseAttachmentOriginalURL(t *testing.T) {
+	a := ParseAttachments([]slack.Attachment{{OriginalURL: "https://example.com/post"}})[0]
+	if a.OriginalURL != "https://example.com/post" {
+		t.Errorf("OriginalURL = %q", a.OriginalURL)
+	}
+}
+
 func TestParseAttachmentImageAndThumb(t *testing.T) {
 	in := []slack.Attachment{{
 		ImageURL: "https://example.com/img.png",
@@ -319,5 +375,68 @@ func TestParseAttachmentNestedBlocks(t *testing.T) {
 	}
 	if sec.Text != "TRU-111 Customer Facing Blacklist Monitoring" {
 		t.Errorf("section text = %q", sec.Text)
+	}
+}
+
+// capturedMentionAttachments is the `attachments` array of Slackbot's
+// "You mentioned @x, but they're not in this channel" ephemeral, as
+// captured from the Slack web client (IDs replaced with placeholders).
+// See docs/superpowers/specs/2026-10-09-interactive-ephemeral-messages-design.md.
+const capturedMentionAttachments = `[{
+  "callback_id":"consistentephemeralmentions_U0EXAMPLE01_1791541429559219_0",
+  "fallback":"You may want to invite them.","id":1,
+  "actions":[
+    {"id":"1","name":"invite","text":"Add Them","type":"button","value":"invite","style":"",
+     "confirm":{"text":"New members will be able to see all of the channel's history, including any files that have been shared in the channel.",
+                "title":"Are you sure you want to add them?","ok_text":"Add","dismiss_text":"Cancel"}},
+    {"id":"2","name":"ignore","text":"Dismiss","type":"button","value":"ignore","style":""},
+    {"id":"3","name":"dont-show-again","text":"Don't Show Again","type":"button","value":"dont-show-again","style":""}]}]`
+
+func decodeCapturedAttachments(t *testing.T) []slack.Attachment {
+	t.Helper()
+	var atts []slack.Attachment
+	if err := json.Unmarshal([]byte(capturedMentionAttachments), &atts); err != nil {
+		t.Fatalf("decoding captured attachments: %v", err)
+	}
+	return atts
+}
+
+// TestParseAttachmentLegacyActions: the buttons of a legacy attachment,
+// with everything chat.attachmentAction echoes back, survive parsing.
+func TestParseAttachmentLegacyActions(t *testing.T) {
+	a := ParseAttachments(decodeCapturedAttachments(t))[0]
+	if a.ID != 1 {
+		t.Errorf("ID = %d, want 1", a.ID)
+	}
+	if a.CallbackID != "consistentephemeralmentions_U0EXAMPLE01_1791541429559219_0" {
+		t.Errorf("CallbackID = %q", a.CallbackID)
+	}
+	if len(a.Actions) != 3 {
+		t.Fatalf("len(Actions) = %d, want 3", len(a.Actions))
+	}
+	add := a.Actions[0]
+	if add.Name != "invite" || add.Text != "Add Them" || add.Type != "button" || add.Value != "invite" {
+		t.Errorf("Actions[0] = %+v", add)
+	}
+	if add.Confirm == nil {
+		t.Fatal("Actions[0].Confirm = nil, want the captured confirm dialog")
+	}
+	if add.Confirm.Title != "Are you sure you want to add them?" || add.Confirm.OKText != "Add" || add.Confirm.DismissText != "Cancel" {
+		t.Errorf("Actions[0].Confirm = %+v", *add.Confirm)
+	}
+	if a.Actions[1].Confirm != nil {
+		t.Errorf("Actions[1].Confirm = %+v, want nil", *a.Actions[1].Confirm)
+	}
+	// slack-go's AttachmentAction has no id field: the parser cannot
+	// see it. The WebSocket path fills it from the raw frame (Task 4).
+	if a.Actions[1].ID != "" {
+		t.Errorf("Actions[1].ID = %q, want empty from slack-go parsing", a.Actions[1].ID)
+	}
+}
+
+func TestParseAttachmentWithoutActions(t *testing.T) {
+	a := ParseAttachments([]slack.Attachment{{Title: "T"}})[0]
+	if a.Actions != nil {
+		t.Errorf("Actions = %+v, want nil", a.Actions)
 	}
 }

@@ -1,6 +1,9 @@
 package messages
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestFlattenMrkdwn(t *testing.T) {
 	resolveUser := func(id string) (string, bool) {
@@ -30,11 +33,14 @@ func TestFlattenMrkdwn(t *testing.T) {
 		{"link with label", "ticket <https://linear.app/x/issue/ABC-1|ABC-1>", "ticket ABC-1"},
 		{"bare link", "see <https://linear.app/x>", "see https://linear.app/x"},
 		{"mailto drops scheme", "mail <mailto:a@b.co|a@b.co>", "mail a@b.co"},
+		{"http bare", "see <http://example.com/x>", "see http://example.com/x"},
+		{"file with label", "open <file:///tmp/a.txt|a.txt>", "open a.txt"},
+		{"javascript untouched", "x <javascript:alert(1)>", "x <javascript:alert(1)>"},
 		{"here", "<!here> deploy", "@here deploy"},
 		{"channel broadcast", "<!channel> deploy", "@channel deploy"},
 		{"everyone", "<!everyone> deploy", "@everyone deploy"},
 		{"special with label", "<!here|@here> deploy", "@here deploy"},
-		{"date token uses fallback", "due <!date^1700000000^{date}|Nov 14>", "due Nov 14"},
+		{"date token formats local date", "due <!date^1700000000^{date_num}|Nov 14>", "due " + time.Unix(1700000000, 0).Format("2006-01-02")},
 		{"usergroup mention with label", "ping <!subteam^S0AB12CD3|@eng> please", "ping @eng please"},
 		{"usergroup label without @ gets one", "ping <!subteam^S0AB12CD3|eng>", "ping @eng"},
 		{"usergroup mention unlabeled falls back", "ping <!subteam^S0AB12CD3>", "ping @group"},

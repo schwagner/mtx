@@ -11,7 +11,7 @@ import (
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
 
-func deliveryModel() Model {
+func deliveryModel() *Model {
 	styles.Apply("dark", config.Theme{})
 	return New([]MessageItem{
 		{TS: "1700000001.000001", UserID: "U-ME", UserName: "me", Text: "one", Timestamp: "1:01 PM", Delivery: core.DeliverySent},
@@ -43,11 +43,11 @@ func TestDeliveryMarkInHeader(t *testing.T) {
 		"1:03 PM": "1:03 PM ✓✓",
 		"1:04 PM": "1:04 PM ✗ not delivered",
 	} {
-		if row := headerRow(t, &m, clock); !strings.Contains(row, want) {
+		if row := headerRow(t, m, clock); !strings.Contains(row, want) {
 			t.Errorf("header %q lacks %q", row, want)
 		}
 	}
-	if row := headerRow(t, &m, "1:02 PM"); strings.ContainsAny(row, "✓✗") {
+	if row := headerRow(t, m, "1:02 PM"); strings.ContainsAny(row, "✓✗") {
 		t.Errorf("message without a status shows one: %q", row)
 	}
 }

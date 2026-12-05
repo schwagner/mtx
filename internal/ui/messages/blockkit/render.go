@@ -8,6 +8,8 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/charmbracelet/x/ansi"
+	"github.com/schwagner/mtx/internal/bubbles/buttonrow"
 	imgpkg "github.com/schwagner/mtx/internal/image"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
@@ -20,21 +22,111 @@ const narrowBreakpoint = 60
 // Render produces a RenderResult for a slice of blocks at the given
 // content width. Width is the available content width AFTER the
 // caller has subtracted avatar gutter and border columns.
+//
+// The rich_text and table blocks the host draws in the message body
+// (BodyBlocks) are skipped; every other one is drawn here, in its
+// place among the other blocks.
 func Render(blocks []Block, ctx Context, width int) RenderResult {
+	return render(blocks, ctx, width, BodyBlocks(blocks))
+}
+
+// HostBody reports whether the host draws a message body row for
+// blocks: they start with a non-empty rich_text or table block (see
+// BodyBlocks), or they render nothing in place of the body
+// (RendersBody), so the text fallback keeps its row.
+func HostBody(blocks []Block) bool {
+	for _, b := range blocks {
+		if !bodyBlock(b) {
+			break
+		}
+		if hasContent(b) {
+			return true
+		}
+	}
+	return !RendersBody(blocks)
+}
+
+// BodyBlocks reports, for each block, whether the host draws it in the
+// message body row rather than Render drawing it in place. The body
+// takes the leading run of rich_text and table blocks, and only when
+// the host draws a body (HostBody). The body is drawn above every
+// other block, so a rich_text or table block after the first other
+// block (a section, say) is drawn in place to keep its order. The body
+// and Render both read this, so each block is drawn exactly once.
+func BodyBlocks(blocks []Block) []bool {
+	in := make([]bool, len(blocks))
+	if !HostBody(blocks) {
+		return in
+	}
+	for i, b := range blocks {
+		if !bodyBlock(b) {
+			break
+		}
+		in[i] = true
+	}
+	return in
+}
+
+// bodyBlock reports whether b is a kind the message body can draw.
+func bodyBlock(b Block) bool {
+	switch b.(type) {
+	case RichTextBlock, TableBlock:
+		return true
+	}
+	return false
+}
+
+// hasContent reports whether a rich_text or table block draws anything.
+func hasContent(b Block) bool {
+	switch v := b.(type) {
+	case RichTextBlock:
+		return RichTextToMrkdwn(v) != ""
+	case TableBlock:
+		return TableToText(v) != ""
+	}
+	return false
+}
+
+// render is Render with the body decision made by the caller: the
+// blocks marked in inBody are left to the host body. Blocks nested in a
+// legacy attachment have no host body, so their caller passes nil:
+// every table is drawn here and rich_text is left to the attachment's
+// text (legacyAttachmentText).
+func render(blocks []Block, ctx Context, width int, inBody []bool) RenderResult {
 	if len(blocks) == 0 || width <= 0 {
 		return RenderResult{}
 	}
 	var out RenderResult
-	for _, b := range blocks {
-		appendBlock(&out, b, ctx, width)
+	for i, b := range blocks {
+		if inBody != nil && inBody[i] {
+			continue
+		}
+		switch v := b.(type) {
+		case TableBlock:
+			appendTable(&out, v, ctx, width)
+			continue
+		case RichTextBlock:
+			if inBody != nil {
+				if s := RichTextToMrkdwn(v); s != "" {
+					if ctx.RenderBody != nil {
+						out.Lines = append(out.Lines, strings.Split(ctx.RenderBody(s, width), "\n")...)
+					} else {
+						out.Lines = append(out.Lines, renderTextLines(s, ctx, width)...)
+					}
+				}
+			}
+			continue
+		}
+		appendBlock(&out, b, ctx, width, true)
 	}
 	out.Height = len(out.Lines)
 	return out
 }
 
 // RendersBody reports whether blocks render content in place of the
-// message text fallback. RichTextBlock renders through the host body
-// row, UnknownBlock renders only a compatibility marker, and a lone
+// message text fallback. A non-empty rich_text or table block counts:
+// HostBody asks only once the body holds none, so Render draws it in
+// place. UnknownBlock renders only a compatibility marker, and a lone
 // DividerBlock does not carry the author's body; none suppress text.
 // Empty blocks likewise preserve the fallback rather than blanking the
 // message.
@@ -63,6 +155,14 @@ func RendersBody(blocks []Block) bool {
 			if len(v.Elements) > 0 {
 				return true
 			}
+		case InputBlock:
+			if v.Label != "" || v.Placeholder != "" || v.Value != "" {
+				return true
+			}
+		case RichTextBlock, TableBlock:
+			if hasContent(v) {
+				return true
+			}
 		}
 	}
 	return false
@@ -71,26 +171,29 @@ func RendersBody(blocks []Block) bool {
 // appendBlock dispatches one block to its renderer and appends the
 // result onto out. Per-block renderers MUST produce lines that each
 // consume <= width display columns.
-func appendBlock(out *RenderResult, b Block, ctx Context, width int) {
+func appendBlock(out *RenderResult, b Block, ctx Context, width int, recordHits bool) {
 	switch v := b.(type) {
 	case DividerBlock:
 		out.Lines = append(out.Lines, renderDivider(width))
 	case HeaderBlock:
-		out.Lines = append(out.Lines, renderHeader(v.Text, width))
+		text := v.Text
+		if ctx.RenderPlainText != nil {
+			text = ctx.RenderPlainText(text)
+		}
+		out.Lines = append(out.Lines, renderHeader(text, width))
 	case SectionBlock:
-		appendSection(out, v, ctx, width)
+		appendSection(out, v, ctx, width, recordHits)
 	case ContextBlock:
 		appendContext(out, v, ctx, width)
 	case ActionsBlock:
-		appendActions(out, v, width)
+		appendActions(out, v, ctx, width, recordHits)
+	case InputBlock:
+		appendInput(out, v, ctx, width)
 	case ImageBlock:
 		appendImageBlock(out, v, ctx, width)
-	case RichTextBlock:
-		// rich_text content is rendered through Message.Text by the
-		// host (after RichTextToMrkdwn reconstructs the newline
-		// structure that Slack's text fallback strips), so the
-		// block renderer itself emits zero lines to avoid
-		// double-rendering.
+	case RichTextBlock, TableBlock:
+		// render decides these: the host body draws the leading ones
+		// (BodyBlocks) and render draws the rest in place.
 		return
 	case UnknownBlock:
 		out.Lines = append(out.Lines, renderUnsupported(v.Type, width))
@@ -102,22 +205,28 @@ func appendBlock(out *RenderResult, b Block, ctx Context, width int) {
 	}
 }
 
-func appendSection(out *RenderResult, s SectionBlock, ctx Context, width int) {
+func appendSection(out *RenderResult, s SectionBlock, ctx Context, width int, recordHits bool) {
 	bodyW := width
 	var accessoryLines []string
 	var accessoryW int
-	var accessoryHit *HitRect // populated for image accessories
+	var accessoryHit *HitRect           // populated for image accessories
+	var accessorySxl map[int]SixelEntry // keyed at fetchOrPlaceholder's rowStart=0; translated after the layout decision below
+	var accessoryAction *ActionHit      // populated for pressable button accessories
 
 	switch acc := s.Accessory.(type) {
 	case LabelAccessory:
-		label := renderControlLabel(acc.Kind, acc.Label)
+		label := renderControlLabel(acc.Kind, acc.Label, ctx.RenderPlainText)
 		accessoryW = lipgloss.Width(label)
 		accessoryLines = []string{label}
 		out.Interactive = true
+		if recordHits && acc.ActionID != "" {
+			accessoryAction = &ActionHit{BlockID: s.BlockID, ActionID: acc.ActionID}
+		}
 	case ImageAccessory:
 		const accRows, accCols = 4, 8
 		if ctx.Fetcher == nil || ctx.Protocol == imgpkg.ProtoOff {
-			label := mutedStyle().Render("[image: " + fallbackAlt(acc.AltText) + "]")
+			label := mutedStyle().Render(fitFallbackLine(width,
+				"[image: "+fallbackAlt(acc.AltText)+"]", "[image]"))
 			accessoryW = lipgloss.Width(label)
 			accessoryLines = []string{label}
 		} else {
@@ -127,18 +236,24 @@ func appendSection(out *RenderResult, s SectionBlock, ctx Context, width int) {
 				accessoryLines = lines
 				accessoryW = accCols
 				out.Flushes = append(out.Flushes, flushes...)
-				if sxl != nil {
-					if out.SixelRows == nil {
-						out.SixelRows = map[int]SixelEntry{}
-					}
-					for k, v := range sxl {
-						out.SixelRows[k] = v
-					}
-				}
+				accessorySxl = sxl
 				h := hit // copy
 				accessoryHit = &h
 			} else {
-				label := mutedStyle().Render("[image: " + fallbackAlt(acc.AltText) + "]")
+				alt := fallbackAlt(acc.AltText)
+				held := ctx.Policy.Decide(acc.URL) == imgpkg.Ask
+				if held {
+					alt += " · not loaded"
+				}
+				// Fitted to the section's width: a stacked accessory is
+				// appended as its own counted row, so an over-wide
+				// label would desync every row below it. See
+				// fitFallbackLine.
+				forms := []string{"[image: " + alt + "]", "[image]"}
+				if held {
+					forms = []string{"[image: " + alt + "]", "[not loaded · I]", "[I]"}
+				}
+				label := mutedStyle().Render(fitFallbackLine(width, forms...))
 				accessoryW = lipgloss.Width(label)
 				accessoryLines = []string{label}
 			}
@@ -190,6 +305,45 @@ func appendSection(out *RenderResult, s SectionBlock, ctx Context, width int) {
 		out.Hits = append(out.Hits, *accessoryHit)
 	}
 
+	// A button accessory has the same footprint and the same layout
+	// translation as an image accessory.
+	if accessoryAction != nil {
+		if sideBySide {
+			accessoryAction.RowStart = startRow
+			accessoryAction.RowEnd = startRow + len(accessoryLines)
+			accessoryAction.ColStart = bodyW + 2
+			accessoryAction.ColEnd = bodyW + 2 + accessoryW
+		} else {
+			accessoryAction.RowStart = startRow + len(bodyLines)
+			accessoryAction.RowEnd = accessoryAction.RowStart + len(accessoryLines)
+			accessoryAction.ColStart = 0
+			accessoryAction.ColEnd = accessoryW
+		}
+		out.ActionHits = append(out.ActionHits, *accessoryAction)
+	}
+
+	// The accessory's sixel placement gets the same translation as its
+	// hit: fetchOrPlaceholder keyed it at row 0 because the section's
+	// layout is not known until here. The fallback rows stay bare -
+	// Col alone says where the image sits, and every place that
+	// splices a fallback grafts it at Col over the row's own body
+	// text, so a partially visible accessory keeps the text beside it.
+	if accessorySxl != nil {
+		if out.SixelRows == nil {
+			out.SixelRows = map[int]SixelEntry{}
+		}
+		for k, v := range accessorySxl {
+			row := startRow + k
+			if sideBySide {
+				v.Col = bodyW + 2
+			} else {
+				row = startRow + len(bodyLines) + k
+				v.Col = 0
+			}
+			out.SixelRows[row] = v
+		}
+	}
+
 	if len(s.Fields) > 0 {
 		out.Lines = append(out.Lines, renderFieldsGrid(s.Fields, ctx, width)...)
 	}
@@ -233,43 +387,83 @@ func appendContext(out *RenderResult, c ContextBlock, ctx Context, width int) {
 	}
 }
 
-func appendActions(out *RenderResult, a ActionsBlock, width int) {
+// appendInput draws a Slack input block read-only: its label, the
+// value the view carries or the placeholder the app would show, and its
+// hint. Forms cannot be filled in yet, but the dialog must still be
+// readable.
+func appendInput(out *RenderResult, in InputBlock, ctx Context, width int) {
+	label := in.Label
+	if label == "" {
+		label = "Input"
+	}
+	if in.Optional {
+		label += " (optional)"
+	}
+	out.Lines = append(out.Lines, fieldLabelStyle().Render(truncateToWidth(label, width)))
+
+	text, style := in.Value, lipgloss.NewStyle().
+		Foreground(styles.TextPrimary).Background(styles.Background)
+	if text == "" {
+		text = in.Placeholder
+		style = mutedStyle().Italic(true)
+	}
+	switch in.ElementKind {
+	case "", "plain_text_input", "unknown":
+		if text == "" {
+			text = "—"
+		}
+		body := text
+		if ctx.WrapText != nil {
+			body = ctx.WrapText(text, max(1, width-2))
+		}
+		rows := strings.Split(body, "\n")
+		bar := controlStyle().Render("▌ ")
+		out.Lines = append(out.Lines, fitFallbackLine(width, bar+style.Render(rows[0])))
+		for _, row := range rows[1:] {
+			out.Lines = append(out.Lines, fitFallbackLine(width, "  "+style.Render(row)))
+		}
+	default:
+		out.Lines = append(out.Lines, fitFallbackLine(width,
+			renderControlLabel(in.ElementKind, text, ctx.RenderPlainText)))
+	}
+	if in.Hint != "" {
+		hint := in.Hint
+		if ctx.WrapText != nil {
+			hint = ctx.WrapText(hint, width)
+		}
+		for _, row := range strings.Split(hint, "\n") {
+			out.Lines = append(out.Lines, fitFallbackLine(width, mutedStyle().Render(row)))
+		}
+	}
+}
+
+func appendActions(out *RenderResult, a ActionsBlock, ctx Context, width int, recordHits bool) {
 	if len(a.Elements) == 0 {
 		return
 	}
 	out.Interactive = true
 
 	const gapW = 2
-	gap := strings.Repeat(" ", gapW)
-
-	var rows []string
-	current := ""
-	currentW := 0
-	for _, el := range a.Elements {
-		label := renderControlLabel(el.Kind, el.Label)
-		labelW := lipgloss.Width(label)
-		var candidateW int
-		var candidate string
-		if current == "" {
-			candidate = label
-			candidateW = labelW
-		} else {
-			candidate = current + gap + label
-			candidateW = currentW + gapW + labelW
-		}
-		if candidateW > width && current != "" {
-			rows = append(rows, current)
-			current = label
-			currentW = labelW
-		} else {
-			current = candidate
-			currentW = candidateW
+	labels := make([]string, len(a.Elements))
+	for i, el := range a.Elements {
+		labels[i] = renderControlLabel(el.Kind, el.Label, ctx.RenderPlainText)
+	}
+	placed := buttonrow.Layout(labels, width, gapW)
+	if recordHits {
+		// The caller can press what it sees: record each element's
+		// footprint in Lines coordinates. Legacy attachments pass
+		// false (their block is synthesized, and its host does not
+		// press it).
+		rowStart := len(out.Lines)
+		for _, p := range placed {
+			out.ActionHits = append(out.ActionHits, ActionHit{
+				BlockID: a.BlockID, ActionID: a.Elements[p.Index].ActionID,
+				RowStart: rowStart + p.Row, RowEnd: rowStart + p.Row + 1,
+				ColStart: p.Col, ColEnd: p.Col + p.Width,
+			})
 		}
 	}
-	if current != "" {
-		rows = append(rows, current)
-	}
-	out.Lines = append(out.Lines, rows...)
+	out.Lines = append(out.Lines, buttonrow.Rows(placed, gapW)...)
 }
 
 // appendImageBlock renders a Slack image block: an optional bold
@@ -291,7 +485,7 @@ func appendImageBlock(out *RenderResult, b ImageBlock, ctx Context, width int) {
 
 	// If we can't render images at all, emit the fallback link.
 	if ctx.Fetcher == nil || ctx.Protocol == imgpkg.ProtoOff {
-		out.Lines = append(out.Lines, renderImageFallback(b.URL))
+		out.Lines = append(out.Lines, renderImageFallback(b.URL, width))
 		return
 	}
 
@@ -300,14 +494,14 @@ func appendImageBlock(out *RenderResult, b ImageBlock, ctx Context, width int) {
 	// to a reasonable default aspect.
 	target := computeBlockImageTarget(b, ctx, width)
 	if target.X <= 0 || target.Y <= 0 {
-		out.Lines = append(out.Lines, renderImageFallback(b.URL))
+		out.Lines = append(out.Lines, renderImageFallback(b.URL, width))
 		return
 	}
 
 	rowStart := len(out.Lines)
 	lines, flushes, sxlMap, hit, ok := fetchOrPlaceholder(b.URL, target, ctx, rowStart)
 	if !ok {
-		out.Lines = append(out.Lines, renderImageFallback(b.URL))
+		out.Lines = append(out.Lines, imageFallback(ctx, b.URL, width))
 		return
 	}
 	out.Lines = append(out.Lines, lines...)
@@ -329,7 +523,10 @@ func appendImageBlock(out *RenderResult, b ImageBlock, ctx Context, width int) {
 // section accessory or actions element. The shape depends on the
 // element kind. Used by both Task 7 (accessories) and Task 9
 // (actions block elements).
-func renderControlLabel(kind, label string) string {
+func renderControlLabel(kind, label string, renderPlainText func(string) string) string {
+	if label != "" && renderPlainText != nil {
+		label = renderPlainText(label)
+	}
 	switch kind {
 	case "button", "workflow_button":
 		text := label
@@ -466,32 +663,11 @@ func renderUnsupported(typeName string, width int) string {
 	return mutedStyle().Render(label)
 }
 
-// truncateToWidth returns s truncated by display columns to at most
-// width. If truncation occurs and width >= 1, the last visible col
-// is replaced with '…'.
+// truncateToWidth clips to display columns without breaking ANSI escapes or
+// graphemes. If truncation occurs, the last visible column is replaced with '…'.
 func truncateToWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	if lipgloss.Width(s) <= width {
-		return s
-	}
-	target := width - 1
-	if target < 0 {
-		target = 0
-	}
-	var b strings.Builder
-	used := 0
-	for _, r := range s {
-		w := lipgloss.Width(string(r))
-		if used+w > target {
-			break
-		}
-		b.WriteRune(r)
-		used += w
-	}
-	if width >= 1 {
-		b.WriteRune('…')
-	}
-	return b.String()
+	return ansi.Truncate(s, width, "…")
 }

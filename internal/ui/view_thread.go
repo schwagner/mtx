@@ -19,8 +19,12 @@
 package ui
 
 import (
-	"charm.land/lipgloss/v2"
+	"strings"
 
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/schwagner/mtx/internal/ui/compose"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
@@ -33,32 +37,66 @@ func (a *App) renderThreadRegion(frame panelLayoutFrame, themeVer int64) string 
 	threadWidth := frame.ThreadWidth
 	threadBorder := frame.ThreadBorder
 
-	threadFocused := a.focusedPanel == PanelThread && !a.mode.composing()
+	// The pane keeps its focused border in insert mode. The cursor
+	// highlight is hidden separately, below.
+	threadFocused := a.focusedPanel == PanelThread
 	// Push focus into the thread panel so the selected-reply "▌"
 	// border dims when unfocused. MUST happen BEFORE the
 	// panelCache hit-check (the cache key includes Version, which
 	// SetFocused bumps via dirty()).
 	a.threadPanel.SetFocused(threadFocused)
+	// Insert mode hides the cursor highlight here too, whether or not
+	// this pane is the one being typed in. The index stays.
+	a.threadPanel.SetCursorHighlight(!a.mode.composing())
 	threadComposeFocused := a.mode.composing() && a.focusedPanel == PanelThread
 	threadLayoutKey := themeVer<<2 | boolToInt(threadFocused)<<1 | boolToInt(threadComposeFocused)
 	a.threadCompose.SetWidth(threadWidth - 2)
 
 	threadComposeView := a.threadCompose.View(threadWidth-2, threadComposeFocused)
-	if pickerView := a.threadCompose.EmojiPickerView(threadWidth - 2); pickerView != "" {
+	popupRows := 0
+	if pickerView := a.threadCompose.PopupView(threadWidth - 2); pickerView != "" {
+		popupRows = lipgloss.Height(pickerView)
 		threadComposeView = pickerView + "\n" + threadComposeView
-	} else if mentionView := a.threadCompose.MentionPickerView(threadWidth - 2); mentionView != "" {
-		threadComposeView = mentionView + "\n" + threadComposeView
-	} else if channelView := a.threadCompose.ChannelPickerView(threadWidth - 2); channelView != "" {
-		threadComposeView = channelView + "\n" + threadComposeView
 	}
 	threadComposeSpacer := lipgloss.NewStyle().Background(styles.Background).Width(threadWidth - 2).Render("")
 	threadComposeView = threadComposeSpacer + "\n" + threadComposeView
+	// Unlike the channel pane's typing row, no row is reserved for
+	// this: it appears only while an app is working on this thread.
+	statusLine := a.renderThreadBotStatusLine(threadWidth - 2)
+	statusRows := 0
+	if statusLine != "" {
+		statusRows = lipgloss.Height(statusLine)
+	}
+	// The draft preview goes between the status line and the spacer,
+	// sized as in the channel pane (no typing row here).
+	inner := contentHeight - 2
+	room := inner - lipgloss.Height(threadComposeView) - 3
+	if statusLine != "" {
+		room -= lipgloss.Height(statusLine)
+	}
+	previewRows := 0
+	key := compose.RenderKey{Theme: themeVer, Pane: a.threadPanel.Version()}
+	if preview := a.draftPreview(&a.threadCompose, a.threadPanel, PanelThread, threadWidth-2, draftPreviewRows(inner, room), key); preview != "" {
+		previewRows = lipgloss.Height(preview)
+		threadComposeView = preview + "\n" + threadComposeView
+	}
+	if statusLine != "" {
+		threadComposeView = statusLine + "\n" + threadComposeView
+	}
 	threadComposeHeight := lipgloss.Height(threadComposeView)
 	threadContentHeight := contentHeight - 2 - threadComposeHeight
 	a.layout.SetThreadHeight(threadContentHeight)
 	if threadContentHeight < 3 {
 		threadContentHeight = 3
 	}
+	// Row layout within the pane: 0 top border, 1..threadContentHeight
+	// replies, then the compose region through to the bottom border at
+	// contentHeight-1 (no typing row is reserved in the thread pane).
+	// Recorded after the minimum clamp and in PanelAt's paneY frame
+	// (top border subtracted), mirroring the channel pane's compose
+	// top.
+	a.layout.SetThreadComposeTop(threadContentHeight)
+	a.layout.SetThreadPopup(threadContentHeight+statusRows+previewRows+1, popupRows)
 
 	// Cached top region.
 	threadTopVersion := a.threadPanel.Version()
@@ -83,6 +121,27 @@ func (a *App) renderThreadRegion(frame panelLayoutFrame, themeVer int64) string 
 	)
 
 	return threadTopBordered + "\n" + threadBottomBordered
+}
+
+// renderThreadBotStatusLine is the open thread's app statuses, each as
+// "<app name> <status>" the way Slack draws them, cut to one row of
+// width cells. "" when no app is working on the thread.
+func (a *App) renderThreadBotStatusLine(width int) string {
+	if !a.typing.Enabled() {
+		return ""
+	}
+	statuses := a.typing.ThreadBotStatuses(a.threadPanel.ChannelID(), a.threadPanel.ThreadTS())
+	if len(statuses) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(statuses))
+	for _, s := range statuses {
+		// Fields: the app's line breaks would otherwise be rows.
+		parts = append(parts, a.userNameFor(s.botUserID)+" "+strings.Join(strings.Fields(s.text), " "))
+	}
+	style := styles.TypingIndicator
+	text := ansi.Truncate(strings.Join(parts, " · "), width-style.GetHorizontalFrameSize(), "…")
+	return style.Width(width).Render(text)
 }
 
 // renderThreadTop is the cached top region of the thread panel

@@ -19,9 +19,11 @@ type KeyMap struct {
 	Tab                 key.Binding
 	ShiftTab            key.Binding
 	ToggleSidebar       key.Binding
+	ToggleWorkspaceRail key.Binding
 	SidebarGrow         key.Binding
 	SidebarShrink       key.Binding
 	ToggleThread        key.Binding
+	ToggleFullscreen    key.Binding
 	FuzzyFinder         key.Binding
 	FuzzyFinderAlt      key.Binding
 	Top                 key.Binding
@@ -37,29 +39,51 @@ type KeyMap struct {
 	ReactionNav         key.Binding
 	Edit                key.Binding
 	Delete              key.Binding
+	RemovePreview       key.Binding
 	CopyMessage         key.Binding
 	CopyPermalink       key.Binding
 	ForwardMessage      key.Binding
 	OpenPreview         key.Binding
+	LoadImages          key.Binding
 	OpenLink            key.Binding
+	OpenSlackLink       key.Binding
 	DownloadFile        key.Binding
 	MarkUnread          key.Binding
+	MarkSet             key.Binding
+	JumpMark            key.Binding
+	JumpToParent        key.Binding
+	MarkBackJump        key.Binding
+	MarksList           key.Binding
+	MarksDelete         key.Binding
+	DraftsList          key.Binding
 	NextUnread          key.Binding
 	PrevUnread          key.Binding
+	NextMention         key.Binding
+	PrevMention         key.Binding
 	ActivityView        key.Binding
 	ActivityUnread      key.Binding
+	AppHome             key.Binding
 	WorkspaceFinder     key.Binding
 	NewMessage          key.Binding
 	ThemeSwitcher       key.Binding
 	ThemeSwitcherGlobal key.Binding
+	ThemeNext           key.Binding
+	ThemePrev           key.Binding // alt+Y: tmux extended-keys; alt+shift+Y: xterm modifyOtherKeys
+	Compact             key.Binding
 	PresenceMenu        key.Binding
 	ToggleSection       key.Binding
 	NavBack             key.Binding
 	NavForward          key.Binding
 	Help                key.Binding
+	HelpCommand         key.Binding
+	Version             key.Binding
 	SaveThread          key.Binding
+	RespondButtons      key.Binding
 	ListReactions       key.Binding
 	UserProfile         key.Binding
+	Huddle              key.Binding
+	Suppress            key.Binding
+	Suppressed          key.Binding
 	WindowPrefix        key.Binding
 	WinSplit            key.Binding
 	WinVSplit           key.Binding
@@ -69,6 +93,7 @@ type KeyMap struct {
 	WinOnly             key.Binding
 	ToggleBroadcast     key.Binding
 	OpenInEditor        key.Binding
+	DraftPreview        key.Binding
 }
 
 func DefaultKeyMap() KeyMap {
@@ -81,7 +106,7 @@ func DefaultKeyMap() KeyMap {
 		Escape:          key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
 		InsertMode:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "insert mode")),
 		CommandMode:     key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command mode")),
-		SearchMode:      key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search")),
+		SearchMode:      key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search channel (filter list in sidebar)")),
 		SearchNext:      key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "next match")),
 		SearchPrev:      key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "prev match")),
 		WorkspaceSearch: key.NewBinding(key.WithKeys("ctrl+f"), key.WithHelp("ctrl+f", "search workspace")),
@@ -106,17 +131,35 @@ func DefaultKeyMap() KeyMap {
 		ReactionNav:     key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "navigate reactions")),
 		Edit:            key.NewBinding(key.WithKeys("E"), key.WithHelp("E", "edit message")),
 		Delete:          key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "delete message")),
+		RemovePreview:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "remove link preview")),
 		CopyMessage:     key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "copy message")),
 		CopyPermalink:   key.NewBinding(key.WithKeys("Y", "C"), key.WithHelp("Y/C", "copy permalink")),
 		ForwardMessage:  key.NewBinding(key.WithKeys("F"), key.WithHelp("F", "forward message")),
 		OpenPreview:     key.NewBinding(key.WithKeys("O", "v"), key.WithHelp("O/v", "open image preview")),
+		LoadImages:      key.NewBinding(key.WithKeys("I"), key.WithHelp("I", "load images the image_loading policy held back")),
 		OpenLink:        key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "open link in message")),
+		OpenSlackLink:   key.NewBinding(key.WithKeys("P"), key.WithHelp("P", "open a pasted Slack message link")),
 		DownloadFile:    key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download file in message")),
 		MarkUnread:      key.NewBinding(key.WithKeys("U"), key.WithHelp("U", "mark unread")),
-		NextUnread:      key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "next unread channel")),
-		PrevUnread:      key.NewBinding(key.WithKeys("A"), key.WithHelp("A", "prev unread channel")),
-		ActivityView:    key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("ctrl+a", "open activity")),
-		ActivityUnread:  key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "Activity: toggle unread-only")),
+		MarkSet:         key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "set mark (sidebar: conversation)")),
+		JumpMark:        key.NewBinding(key.WithKeys("'", "`"), key.WithHelp("'/`", "jump to mark")),
+		JumpToParent:    key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "go to the open thread's message in its channel")),
+		// Keyless help-only entries (same trick as WorkspaceFinder
+		// below). The back-jump is the doubled apostrophe consumed
+		// inside the ' chord, and the two commands are dispatched from
+		// the command registry, so none of them is a KeyMap binding —
+		// but all three need to appear in the help overlay.
+		MarkBackJump:   key.NewBinding(key.WithHelp("''", "back-jump to where you jumped from")),
+		MarksList:      key.NewBinding(key.WithHelp(":marks", "list marks")),
+		MarksDelete:    key.NewBinding(key.WithHelp(":delmarks", "delete marks by letter")),
+		DraftsList:     key.NewBinding(key.WithHelp(":drafts", "list Slack drafts")),
+		NextUnread:     key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "next unread channel")),
+		PrevUnread:     key.NewBinding(key.WithKeys("A"), key.WithHelp("A", "prev unread channel")),
+		NextMention:    key.NewBinding(key.WithKeys("z"), key.WithHelp("z", "next channel with mentions")),
+		PrevMention:    key.NewBinding(key.WithKeys("Z"), key.WithHelp("Z", "prev channel with mentions")),
+		ActivityView:   key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("ctrl+a / :activity", "open activity")),
+		ActivityUnread: key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "Activity: toggle unread-only")),
+		AppHome:        key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "app: home tab / messages")),
 		// Keyless: ctrl+w is reserved as the window-command prefix
 		// (window-management design §4). The keyless binding never
 		// matches but keeps the help-overlay entry pointing at :ws
@@ -125,16 +168,30 @@ func DefaultKeyMap() KeyMap {
 		NewMessage:          key.NewBinding(key.WithKeys("ctrl+n"), key.WithHelp("ctrl+n", "new message")),
 		ThemeSwitcher:       key.NewBinding(key.WithKeys("ctrl+y"), key.WithHelp("ctrl+y", "switch theme (per workspace)")),
 		ThemeSwitcherGlobal: key.NewBinding(key.WithKeys("ctrl+shift+y"), key.WithHelp("ctrl+shift+y", "set default theme")),
+		ThemeNext:           key.NewBinding(key.WithKeys("alt+y"), key.WithHelp("alt+y", "next theme (per workspace)")),
+		ThemePrev:           key.NewBinding(key.WithKeys("alt+shift+y", "alt+Y", "alt+shift+Y"), key.WithHelp("alt+shift+y", "prev theme (per workspace)")),
+		Compact:             key.NewBinding(key.WithHelp(":compact", "Toggle compact (IRC-like) style")),
 		PresenceMenu:        key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("ctrl+s", "set status")),
+		ToggleWorkspaceRail: key.NewBinding(key.WithKeys("ctrl+g"), key.WithHelp("ctrl+g", "toggle workspace rail")),
 		ToggleSection:       key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle section")),
 		NavBack:             key.NewBinding(key.WithKeys("ctrl+h"), key.WithHelp("ctrl+h", "navigate back")),
 		// ctrl+k was the original forward key. It stays bound for
 		// existing users but is left out of the help overlay.
-		NavForward:    key.NewBinding(key.WithKeys("ctrl+l", "ctrl+k"), key.WithHelp("ctrl+l", "navigate forward")),
-		Help:          key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "show keybindings")),
-		SaveThread:    key.NewBinding(key.WithKeys("S"), key.WithHelp("S", "save thread")),
-		ListReactions: key.NewBinding(key.WithKeys("L"), key.WithHelp("L", "list reactions")),
-		UserProfile:   key.NewBinding(key.WithKeys("K"), key.WithHelp("K", "show author's profile")),
+		NavForward: key.NewBinding(key.WithKeys("ctrl+l", "ctrl+k"), key.WithHelp("ctrl+l", "navigate forward")),
+		Help:       key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "show keybindings")),
+		// Keyless, like MarksList: :help is dispatched from the
+		// command registry. Kept apart from Help so the status-bar
+		// hint, built from Help's key, stays "? for keybindings".
+		HelpCommand:    key.NewBinding(key.WithHelp(":help", "show keybindings and : commands")),
+		Version:        key.NewBinding(key.WithHelp(":version", "show the running build's version")),
+		SaveThread:     key.NewBinding(key.WithKeys("S"), key.WithHelp("S", "save thread")),
+		RespondButtons: key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "respond to message buttons")),
+		ListReactions:  key.NewBinding(key.WithKeys("L"), key.WithHelp("L", "list reactions")),
+		UserProfile:    key.NewBinding(key.WithKeys("K"), key.WithHelp("K", "show author's profile")),
+		Huddle:         key.NewBinding(key.WithKeys("H"), key.WithHelp("H / :huddle", "copy huddle link")),
+		// Keyless, like MarksList: dispatched from the command registry.
+		Suppress:   key.NewBinding(key.WithHelp(":suppress", "hide this author's messages")),
+		Suppressed: key.NewBinding(key.WithHelp(":suppressed", "list hidden authors")),
 		// Window commands (design §4). WindowPrefix is the only real
 		// binding; the Win* entries are keyless help-only bindings
 		// (same trick as WorkspaceFinder above) — actual dispatch of
@@ -151,6 +208,13 @@ func DefaultKeyMap() KeyMap {
 		// Alt+Enter sends and broadcasts in a single keystroke.
 		ToggleBroadcast: key.NewBinding(key.WithKeys("ctrl+o"), key.WithHelp("ctrl+o / alt+enter", "also send reply to channel")),
 		// Shadows the textarea's own ctrl+e (LineEnd); "End" still works.
-		OpenInEditor: key.NewBinding(key.WithKeys("ctrl+e"), key.WithHelp("ctrl+e", "edit message in $EDITOR")),
+		OpenInEditor: key.NewBinding(key.WithKeys("ctrl+e"), key.WithHelp("ctrl+e", "edit or show message in $EDITOR")),
+		// Insert mode, either compose box: shows or hides the draft
+		// preview above the box being typed in. Sending or leaving
+		// insert mode closes it.
+		DraftPreview: key.NewBinding(key.WithKeys("ctrl+r"), key.WithHelp("ctrl+r", "show / hide the draft preview")),
+		// Normal mode: the focused pane (sidebar, channel or thread)
+		// fills the terminal; f again returns to the panes.
+		ToggleFullscreen: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "toggle fullscreen for focused pane")),
 	}
 }

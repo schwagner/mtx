@@ -2,24 +2,28 @@
 //
 // Insert-mode key handler (Phase 5l).
 //
-// Insert mode routes keys to the active compose textarea (main
-// compose or thread compose, depending on focusedPanel + thread
-// visibility). It also owns:
+// Insert mode routes keys to the thread compose when the thread panel
+// is focused and visible, else to the channel compose. The exception
+// is Esc during an edit: it goes to the compose hosting the edit
+// (editing.Panel()), whatever has focus. It also owns:
 //
-//   - Esc with active upload     -> "Upload in progress" toast (Esc
-//     doesn't cancel an in-flight
-//     upload).
+//   - Any key with active upload -> "Upload in progress" toast (no
+//     draft mutations or sends while an upload is in flight).
 //   - Esc with active edit       -> close any open compose picker
 //     first, else cancel the edit.
 //   - Esc otherwise              -> close any open compose picker
-//     first, else exit insert mode.
-//   - With compose.vim_mode, Esc that would cancel the edit or leave
-//     a non-empty composer goes to vi normal mode instead
-//     (ModeComposeNormal, mode_compose_normal.go).
+//     first, else exit insert mode (closing the draft preview).
+//   - With compose.vim_mode, Esc that would leave a non-empty
+//     composer goes to vi normal mode instead (ModeComposeNormal,
+//     mode_compose_normal.go).
+//   - App Ctrl hotkey with stay_in_insert_after_send on and an empty
+//     composer -> exit insert mode and run it as in normal mode.
 //   - Ctrl+V                     -> smartPaste (clipboard image /
 //     file path / verbatim text).
 //   - Ctrl+U                     -> clear compose (text +
-//     attachments + uploading flag).
+//     attachments + uploading flag); the draft preview stays.
+//   - Ctrl+R                     -> show / hide the draft preview
+//     above the active compose (works with a picker open).
 //   - Ctrl+O (thread compose)    -> toggle "also send to channel" for
 //     the next thread reply.
 //   - Ctrl+E                     -> edit the draft in $VISUAL/$EDITOR
@@ -32,9 +36,10 @@
 //     typing-indicator emit on every
 //     text keystroke.
 //
-// Compose-overlay pickers (emoji / @mention / #channel) get
-// priority on Up/Down/Enter: when a picker is active, those keys
-// go to the picker so the user can navigate / select.
+// Compose-overlay pickers (emoji / @mention / #channel / slash
+// command) get priority on Up/Down/Enter: when a picker is active,
+// those keys go to the picker so the user can navigate / select.
+// Enter completes a slash command instead of running it.
 package ui
 
 import (
@@ -42,7 +47,25 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/schwagner/mtx/internal/core"
+	"github.com/schwagner/mtx/internal/ui/compose"
 )
+
+// applyPickerKey gives the open popup msg. handled is false only when
+// Enter closed the slash picker without changing the text: nothing
+// matched, so the popup was not even drawn, and the send path should
+// run the command or post the text. Every other key stays with the popup.
+func applyPickerKey(c *compose.Model, msg tea.KeyMsg, isSend bool) (tea.Cmd, bool) {
+	wasCommand := c.IsCommandActive()
+	before := c.Value()
+	updated, cmd := c.Update(msg)
+	*c = updated
+	if wasCommand && isSend && !c.IsCommandActive() && c.Value() == before {
+		return nil, false
+	}
+	return cmd, true
+}
 
 func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if a.compose.Uploading() || a.threadCompose.Uploading() {
@@ -50,37 +73,18 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 		// in-flight caption or send through the other composer. A
 		// single early return covers every key (Esc included),
 		// replacing the former Esc-only guard.
-		return a.uploadToastCmd("Upload in progress", 2*time.Second)
+		return toastWithClear(a, "Upload in progress", 2*time.Second)
 	}
 	if a.editing.IsActive() && key.Matches(msg, a.keys.Escape) {
 		// If a picker is active in the relevant compose, close it
 		// instead of cancelling the edit.
+		target := &a.compose
 		if a.editing.Panel() == PanelThread {
-			if a.threadCompose.IsEmojiActive() {
-				a.threadCompose.CloseEmoji()
-				return nil
-			}
-			if a.threadCompose.IsMentionActive() {
-				a.threadCompose.CloseMention()
-				return nil
-			}
-			if a.threadCompose.IsChannelActive() {
-				a.threadCompose.CloseChannel()
-				return nil
-			}
-		} else {
-			if a.compose.IsEmojiActive() {
-				a.compose.CloseEmoji()
-				return nil
-			}
-			if a.compose.IsMentionActive() {
-				a.compose.CloseMention()
-				return nil
-			}
-			if a.compose.IsChannelActive() {
-				a.compose.CloseChannel()
-				return nil
-			}
+			target = &a.threadCompose
+		}
+		if target.PickerActive() {
+			target.DismissPicker()
+			return nil
 		}
 		if a.composeVim {
 			a.enterComposeNormal()
@@ -89,43 +93,40 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 		a.cancelEdit()
 		return nil
 	}
+	if a.stayInInsertAfterSend && a.insertComposerEmpty() && a.isAppHotkey(msg) {
+		// Every app Ctrl shortcut doubles as a textarea editing key
+		// (ctrl+p previous line, ctrl+a line start, ...). With
+		// stay_in_insert_after_send on, insert mode is where a send
+		// leaves you, so with nothing in the composer the shortcut
+		// means what it means in normal mode. Leaving insert mode
+		// this way rechecks waiting dialogs, as Esc does, sequenced
+		// after the shortcut's command so a modal or view that
+		// command opens (ctrl+n's picker comes from the message it
+		// returns) is in place first; a dialog under a modal waits
+		// for it to close.
+		a.exitInsert()
+		cmd := handleNormalMode(a, msg)
+		if cmd == nil {
+			return a.tryOpenActionPrompt()
+		}
+		return tea.Sequence(cmd, func() tea.Msg { return actionPromptRecheckMsg{} })
+	}
 	if key.Matches(msg, a.keys.Escape) {
 		// If a picker is active, close it instead of exiting insert mode.
+		target := &a.compose
 		if a.focusedPanel == PanelThread && a.threadVisible {
-			if a.threadCompose.IsEmojiActive() {
-				a.threadCompose.CloseEmoji()
-				return nil
-			}
-			if a.threadCompose.IsMentionActive() {
-				a.threadCompose.CloseMention()
-				return nil
-			}
-			if a.threadCompose.IsChannelActive() {
-				a.threadCompose.CloseChannel()
-				return nil
-			}
-		} else {
-			if a.compose.IsEmojiActive() {
-				a.compose.CloseEmoji()
-				return nil
-			}
-			if a.compose.IsMentionActive() {
-				a.compose.CloseMention()
-				return nil
-			}
-			if a.compose.IsChannelActive() {
-				a.compose.CloseChannel()
-				return nil
-			}
+			target = &a.threadCompose
+		}
+		if target.PickerActive() {
+			target.DismissPicker()
+			return nil
 		}
 		if a.composeVim && a.activeComposer().Value() != "" {
 			a.enterComposeNormal()
 			return nil
 		}
-		a.SetMode(ModeNormal)
-		a.compose.Blur()
-		a.threadCompose.Blur()
-		return nil
+		a.exitInsert()
+		return a.tryOpenActionPrompt()
 	}
 
 	code := msg.Key().Code
@@ -149,16 +150,23 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if a.focusedPanel == PanelThread && a.threadVisible {
 		target = &a.threadCompose
 	}
-	if code == 'u' && mod == tea.ModCtrl {
-		target.Reset()
+	if key.Matches(msg, a.keys.DraftPreview) {
+		target.TogglePreview()
 		return nil
 	}
-	// If a compose-overlay picker (emoji / @mention / #channel)
-	// is active, let it own Up/Down so users can navigate the
-	// suggestion list. Without this guard, the jump-to-start/end
-	// shortcuts below swallow the arrow keys before the picker
-	// ever sees them.
-	pickerActive := target.IsEmojiActive() || target.IsMentionActive() || target.IsChannelActive()
+	if code == 'u' && mod == tea.ModCtrl {
+		// Clearing the box is not a send: the draft preview stays.
+		preview := target.PreviewOn()
+		target.Reset()
+		target.SetPreview(preview)
+		return nil
+	}
+	// If a compose-overlay picker (emoji / @mention / #channel /
+	// slash command) is active, let it own Up/Down so users can
+	// navigate the suggestion list. Without this guard, the
+	// jump-to-start/end shortcuts below swallow the arrow keys
+	// before the picker ever sees them.
+	pickerActive := target.PickerActive()
 	// Ctrl+O toggles Slack's "Also send to #channel" for the next
 	// thread reply. Thread compose only -- the channel compose has no
 	// broadcast concept. Skipped while a picker is active so picker
@@ -190,10 +198,10 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if a.focusedPanel == PanelThread && a.threadVisible {
 		// If a picker is active, forward all keys to compose
 		// (including Enter).
-		if a.threadCompose.IsEmojiActive() || a.threadCompose.IsMentionActive() || a.threadCompose.IsChannelActive() {
-			var cmd tea.Cmd
-			a.threadCompose, cmd = a.threadCompose.Update(msg)
-			return cmd
+		if a.threadCompose.PickerActive() {
+			if cmd, handled := applyPickerKey(&a.threadCompose, msg, isSend); handled {
+				return cmd
+			}
 		}
 
 		// Thread reply compose.
@@ -203,10 +211,23 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 			return cmd
 		}
 		if isSend {
+			// A channel that takes no messages takes no thread replies
+			// either.
+			if !a.editing.IsActive() {
+				if r := a.sendBlockedReason(a.threadPanel.ChannelID()); r != "" {
+					return toastWithClear(a, r, 2*time.Second)
+				}
+			}
+			if cmd, ok := a.trySlashCommand(PanelThread, &a.threadCompose, a.threadPanel.ChannelID(), a.threadPanel.ThreadTS()); ok {
+				return cmd
+			}
 			if len(a.threadCompose.Attachments()) > 0 {
 				cmd := a.submitWithAttachments(&a.threadCompose)
 				if a.threadCompose.Uploading() {
-					a.exitInsertAfterSend()
+					// An upload keeps the composer busy until its
+					// result lands, so leave insert mode whatever
+					// stay_in_insert_after_send says.
+					a.exitInsert()
 				}
 				return cmd
 			}
@@ -220,8 +241,9 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 				a.threadCompose.Reset()
 				threadTS := a.threadPanel.ThreadTS()
 				channelID := a.threadPanel.ChannelID()
+				a.noteDraftSent(core.DraftKey{TeamID: a.activeTeamID, ChannelID: channelID, ThreadTS: threadTS})
 				a.exitInsertAfterSend()
-				return func() tea.Msg {
+				send := func() tea.Msg {
 					return SendThreadReplyMsg{
 						ChannelID: channelID,
 						ThreadTS:  threadTS,
@@ -229,6 +251,7 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 						Broadcast: broadcast,
 					}
 				}
+				return tea.Batch(send, a.tryOpenActionPrompt())
 			}
 			return nil
 		}
@@ -241,10 +264,10 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	// Channel message compose.
 	// If a picker is active, forward all keys to compose
 	// (including Enter).
-	if a.compose.IsEmojiActive() || a.compose.IsMentionActive() || a.compose.IsChannelActive() {
-		var cmd tea.Cmd
-		a.compose, cmd = a.compose.Update(msg)
-		return cmd
+	if a.compose.PickerActive() {
+		if cmd, handled := applyPickerKey(&a.compose, msg, isSend); handled {
+			return cmd
+		}
 	}
 
 	if isNewline {
@@ -253,10 +276,20 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 		return cmd
 	}
 	if isSend {
+		// Backstop: the channel cannot receive messages (the probe may
+		// land after insert mode was entered by a path other than `i`).
+		if a.composeDisabled && !a.editing.IsActive() {
+			return toastWithClear(a, a.composeBlockedText(), 2*time.Second)
+		}
+		if cmd, ok := a.trySlashCommand(PanelMessages, &a.compose, a.activeChannelID, ""); ok {
+			return cmd
+		}
 		if len(a.compose.Attachments()) > 0 {
 			cmd := a.submitWithAttachments(&a.compose)
 			if a.compose.Uploading() {
-				a.exitInsertAfterSend()
+				// Same as the thread branch: an in-flight upload
+				// leaves insert mode regardless of the option.
+				a.exitInsert()
 			}
 			return cmd
 		}
@@ -271,13 +304,15 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 			// runs, so the send must use this local snapshot.
 			channelID := a.activeChannelID
 			a.compose.Reset()
+			a.noteDraftSent(core.DraftKey{TeamID: a.activeTeamID, ChannelID: channelID})
 			a.exitInsertAfterSend()
-			return func() tea.Msg {
+			send := func() tea.Msg {
 				return SendMessageMsg{
 					ChannelID: channelID,
 					Text:      text,
 				}
 			}
+			return tea.Batch(send, a.tryOpenActionPrompt())
 		}
 		return nil
 	}
@@ -286,4 +321,38 @@ func handleInsertMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	a.compose, cmd = a.compose.Update(msg)
 	a.typingOut.MaybeSend(a.activeChannelID)
 	return cmd
+}
+
+// insertComposerEmpty reports whether the composer insert mode is typing
+// into holds nothing: no text, no attachments, and no edit in progress.
+// The thread composer is the target when the thread pane is focused and
+// visible, matching the Esc handling above.
+func (a *App) insertComposerEmpty() bool {
+	if a.editing.IsActive() {
+		return false
+	}
+	c := &a.compose
+	if a.focusedPanel == PanelThread && a.threadVisible {
+		c = &a.threadCompose
+	}
+	return c.Value() == "" && len(c.Attachments()) == 0
+}
+
+// isAppHotkey reports whether msg is one of the app's Ctrl shortcuts that
+// insert mode hands to the normal-mode handler when the composer is empty
+// (see insertComposerEmpty). Keys people repeat to delete text stay out,
+// so one press too many cannot change mode: Ctrl+W (delete word, the
+// window prefix), Ctrl+H (backspace, back) and Ctrl+K (delete to line
+// end, forward), and with Ctrl+K its forward twin Ctrl+L. So do Ctrl+E
+// (external editor) and Ctrl+O (broadcast), which are composer keys, and
+// Ctrl+U / Ctrl+D, which scroll a pane and would leave insert mode for
+// no gain. The rest work again after Esc.
+func (a *App) isAppHotkey(msg tea.KeyMsg) bool {
+	return key.Matches(msg,
+		a.keys.FuzzyFinder, a.keys.FuzzyFinderAlt,
+		a.keys.NewMessage, a.keys.ActivityView,
+		a.keys.WorkspaceSearch, a.keys.PresenceMenu,
+		a.keys.ToggleSidebar, a.keys.ToggleWorkspaceRail, a.keys.ToggleThread,
+		a.keys.ThemeSwitcher, a.keys.ThemeSwitcherGlobal,
+	)
 }

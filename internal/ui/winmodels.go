@@ -21,11 +21,16 @@ import (
 func (a *App) newWindowModel(chName string) *messages.Model {
 	m := messages.New(nil, chName)
 	m.SetAvatarFunc(a.avatarFn)
+	m.SetSixelAvatarFunc(a.sixelAvatarFn)
+	m.SetReplyAvatarFunc(a.replyAvatarFunc())
 	m.SetUserNames(a.userNames)
 	m.SetUserStatuses(a.presence.peers)
 	m.SetChannelNames(a.channelNames)
 	m.SetUserGroups(a.userGroups)
+	m.SetCurrentUser(a.currentUserID)
+	m.SetSelfUserGroups(a.selfGroups)
 	m.SetEmojiContext(a.emojiCtx)
+	m.SetCompact(a.compact)
 	if a.emojiCustoms != nil {
 		// SetCustomEmoji ran after SetEmojiContext: its customs map
 		// supersedes the one captured inside emojiCtx.
@@ -33,7 +38,8 @@ func (a *App) newWindowModel(chName string) *messages.Model {
 	}
 	m.SetImageContext(a.imageCtx)
 	m.SetSpinnerFrame(a.spinnerFrame)
-	return &m
+	a.installChannelHide(m)
+	return m
 }
 
 // modelsForChannel returns the models of every window viewing chID,
@@ -57,13 +63,7 @@ func (a *App) modelsForChannel(chID string) []*messages.Model {
 	}
 	var out []*messages.Model
 	for _, id := range a.wins.Leaves() {
-		winChID := ""
-		if id == a.focusedWin {
-			winChID = a.activeChannelID
-		} else if ch, ok := a.wins.Channel(id); ok {
-			winChID = ch.ID
-		}
-		if winChID == chID {
+		if a.leafChannel(id) == chID {
 			if m := a.winModels[id]; m != nil {
 				out = append(out, m)
 			}
@@ -84,7 +84,21 @@ func cloneMessageItem(item messages.MessageItem) messages.MessageItem {
 	if len(item.Reactions) > 0 {
 		item.Reactions = append([]messages.ReactionItem(nil), item.Reactions...)
 	}
+	item.HuddleRoom = cloneHuddleRoom(item.HuddleRoom)
 	return item
+}
+
+// cloneHuddleRoom copies a room so each model owns its Participants and
+// Raw; the room is never mutated after capture, but a copy keeps that a
+// property of the data rather than of every reader. nil stays nil.
+func cloneHuddleRoom(r *messages.HuddleRoom) *messages.HuddleRoom {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.Participants = append([]string(nil), r.Participants...)
+	c.Raw = append([]byte(nil), r.Raw...)
+	return &c
 }
 
 // cloneMessageItems deep-copies a message slice for handing to a

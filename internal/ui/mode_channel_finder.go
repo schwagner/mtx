@@ -6,6 +6,8 @@
 // result:
 //   - Synthetic "threads" destination -> activate the threads
 //     view (ThreadsViewActivatedMsg).
+//   - Synthetic "drafts" destination -> activate the drafts
+//     view (DraftsViewActivatedMsg).
 //   - Already-joined channel -> select it (ChannelSelectedMsg).
 //   - Not yet joined -> fire a Join via the channels service;
 //     ChannelJoinedMsg (reducer_channels) folds it into the
@@ -14,8 +16,6 @@ package ui
 
 import (
 	tea "charm.land/bubbletea/v2"
-
-	"github.com/schwagner/mtx/internal/ids"
 )
 
 func handleChannelFinderMode(a *App, msg tea.KeyMsg) tea.Cmd {
@@ -28,26 +28,16 @@ func handleChannelFinderMode(a *App, msg tea.KeyMsg) tea.Cmd {
 		}
 		a.channelFinder.Close()
 		a.SetMode(ModeNormal)
-		// Synthetic destinations (e.g. Threads view) live alongside
+		// Synthetic destinations (Threads, Drafts) live alongside
 		// channels in the finder but route to a view activation
 		// rather than a channel switch.
 		if result.Type == "threads" {
 			return func() tea.Msg { return ThreadsViewActivatedMsg{} }
 		}
-		// Already-joined: switch immediately. Not joined: kick off
-		// a join command; ChannelJoinedMsg will fold the channel
-		// into the sidebar and switch to it.
-		if result.Joined {
-			a.sidebar.SelectByID(result.ID)
-			return func() tea.Msg {
-				return ChannelSelectedMsg{ID: result.ID, Name: result.Name, Type: result.Type}
-			}
+		if result.Type == "drafts" {
+			return func() tea.Msg { return DraftsViewActivatedMsg{} }
 		}
-		channels := a.channels
-		id, name := ids.ChannelID(result.ID), result.Name
-		return func() tea.Msg {
-			return channels.Join(id, name)
-		}
+		return a.openChannel(*result)
 	}
 
 	// Check if finder closed itself (Esc).

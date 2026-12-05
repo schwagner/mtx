@@ -9,7 +9,9 @@ import (
 	"context"
 	"image"
 	"io/fs"
+	"time"
 
+	"github.com/schwagner/mtx/internal/core/blocks"
 	"github.com/schwagner/mtx/internal/ids"
 	imgpkg "github.com/schwagner/mtx/internal/image"
 )
@@ -39,6 +41,70 @@ type ReactionService interface {
 	// LoadFrecent calls surface it. Called after every successful
 	// reaction add.
 	RecordFrecent(emoji string)
+}
+
+// InteractionService presses interactive message elements. Pressing is
+// intent from the action dialog; on success Slack answers over the
+// WebSocket (an ephemeral is deleted), so only the error comes back and App
+// turns it into a toast. Blocking: callers run it from a tea.Cmd.
+//
+// Build one with NewInteractionService.
+type InteractionService interface {
+	// PressAttachmentAction presses a legacy attachment button, echoing
+	// action back as received (chat.attachmentAction). serviceID is the
+	// posting app's bot ID.
+	PressAttachmentAction(channelID ids.ChannelID, messageTS ids.MessageTS,
+		attachmentID int, callbackID, serviceID string, action blocks.LegacyAction, ephemeral bool) error
+
+	// PressBlockAction presses a Block Kit button on a message
+	// (blocks.actions) in workspace teamID. serviceID is the posting app's
+	// bot ID. The app usually answers by editing the message.
+	PressBlockAction(teamID string, channelID ids.ChannelID, messageTS ids.MessageTS, serviceID, blockID string, action blocks.ActionElement) error
+}
+
+// CommandService runs Slack slash commands and exposes the workspace's
+// command list for completion. Run is blocking (callers run it from a
+// tea.Cmd). What a command produces arrives over the WebSocket, so only
+// the error comes back: *CommandError when Slack refuses the command,
+// any other error for a transport failure. List does not block.
+//
+// Build one with NewCommandService.
+type CommandService interface {
+	// Run executes command ("/giphy", with its slash, lowercased) with
+	// args in channelID of workspace teamID — the one the command was
+	// typed in, which the user may have switched away from since — in
+	// threadTS's thread when threadTS is set.
+	// args is wire-form text (<@U…>, <#C…|name>); "" for none.
+	Run(teamID string, channelID ids.ChannelID, threadTS ids.ThreadTS, command, args string) error
+
+	// List returns the active workspace's slash commands, the slice
+	// published at connect. It does not block and it does not copy:
+	// callers must not mutate the result. Nil before the fetch lands
+	// or when the fetch failed.
+	List() []SlashCommand
+}
+
+// DraftService syncs composer drafts with Slack's own (drafts.*). Every
+// method is blocking; callers run it from a tea.Cmd. teamID / key.TeamID
+// names the workspace, which need not be the active one.
+//
+// Build one with NewDraftService.
+type DraftService interface {
+	// Load lists the workspace's active drafts.
+	Load(teamID string) ([]Draft, error)
+	// Save makes text (wire form) the conversation's draft. edited is
+	// when the text was last changed. ErrDraftHandsOff when the
+	// conversation's draft is one slk won't overwrite. current, checked
+	// under the engine's per-conversation lock before any API call, is
+	// an escape hatch for a save built before a later send or delete
+	// for the same conversation: when current reports false the call
+	// makes no API call and answers ErrDraftStale. nil means always
+	// current (the quit flush passes nil).
+	Save(key DraftKey, text string, edited time.Time, current func() bool) (DraftSaveResult, error)
+	// Discard deletes the conversation's draft, if slk knows of one.
+	Discard(key DraftKey) error
+	// Delete deletes one draft by id (the Drafts list).
+	Delete(teamID, draftID string) error
 }
 
 // ThreadService is the App's interface to Slack's thread surfaces:
@@ -105,8 +171,8 @@ type ThreadService interface {
 // view — @mentions, thread replies, reactions to your messages, and
 // DMs. Implementations are wired by cmd/slk/main.go.
 //
-// Marking items read is out of scope: opening an item marks the
-// underlying conversation read via existing paths.
+// SetRead changes one item's read state in the feed itself; opening an
+// item also marks its conversation read through the existing paths.
 type ActivityService interface {
 	// Fetch loads the first page of the Activity feed for teamID.
 	// limit is the max items; unreadOnly requests the server-side
@@ -118,6 +184,11 @@ type ActivityService interface {
 	// wanted message timestamps. Returns a Msg (typically
 	// ActivityBodiesLoadedMsg), or nil when there's nothing to fetch.
 	Hydrate(teamID ids.TeamID, refs map[string][]string) Msg
+
+	// SetRead marks item read (read=true) or unread in teamID's
+	// Activity feed. Returns a Msg (typically ActivityReadSetMsg,
+	// carrying any error so the caller can undo an optimistic change).
+	SetRead(teamID ids.TeamID, item ActivityItem, read bool) Msg
 }
 
 // MessageService is the App's interface to Slack's per-message
@@ -138,7 +209,8 @@ type MessageService interface {
 	// not read from the active workspace when this synchronous call executes.
 	// Callers run it off the Update loop; it does not produce send/compose events.
 	// On success, returns the actual posted timestamp and permalink text.
-	Forward(ctx context.Context, teamID string, sourceChannelID ids.ChannelID, ts ids.MessageTS, destinationChannelID ids.ChannelID) (ForwardResult, error)
+	// threadTS is the source's thread when it is a reply (see Permalink).
+	Forward(ctx context.Context, teamID string, sourceChannelID ids.ChannelID, ts ids.MessageTS, threadTS ids.ThreadTS, destinationChannelID ids.ChannelID) (ForwardResult, error)
 
 	// Edit dispatches chat.update for the message identified by
 	// (channelID, ts), replacing its text with newText.
@@ -149,6 +221,16 @@ type MessageService interface {
 	// (channelID, ts). Returns a Msg (typically MessageDeletedMsg).
 	Delete(channelID ids.ChannelID, ts ids.MessageTS) Msg
 
+	// RemoveAttachment dispatches chat.deleteAttachment: it removes the
+	// legacy attachment (link preview) numbered attachmentID from the
+	// message identified by (channelID, ts). teamID is the workspace the
+	// key was pressed in, which the user may have switched away from
+	// since; it, not the active workspace, names the client to use.
+	// Returns a Msg (typically AttachmentRemovedMsg) whose error is
+	// *AttachmentRefusedError when the preview was certainly not removed.
+	// Never retried.
+	RemoveAttachment(teamID string, channelID ids.ChannelID, ts ids.MessageTS, attachmentID int) Msg
+
 	// MarkUnread dispatches conversations.mark (channel-level) or
 	// subscriptions.thread.mark (when threadTS != "") with the
 	// rolled-back boundaryTS. unreadCount is forwarded to the result
@@ -158,9 +240,12 @@ type MessageService interface {
 
 	// Permalink resolves the Slack permalink URL for the message
 	// identified by (channelID, ts). Used by the copy-permalink
-	// keybind. Synchronous (HTTP); callers wrap in a goroutine to
-	// avoid blocking the Update loop.
-	Permalink(ctx context.Context, channelID ids.ChannelID, ts ids.MessageTS) (string, error)
+	// keybind. threadTS is the message's thread when it is a reply
+	// (empty, or ts itself, for a channel message): where Slack refuses
+	// the API call (Enterprise Grid) the link is built locally, and a
+	// reply's link needs its thread. Synchronous (HTTP); callers wrap in a
+	// goroutine to avoid blocking the Update loop.
+	Permalink(ctx context.Context, channelID ids.ChannelID, ts ids.MessageTS, threadTS ids.ThreadTS) (string, error)
 }
 
 // ChannelService is the App's interface to the Slack channels API,
@@ -195,6 +280,14 @@ type ChannelService interface {
 	// recent messages, or nil if no cache exists. Used by
 	// ChannelSelectedMsg's tiered render policy.
 	ReadCache(channelID ids.ChannelID) []MessageItem
+
+	// ReadCacheRange returns the local-cache snapshot of channelID's
+	// messages with oldestTS <= ts <= newestTS (an empty newestTS has
+	// no upper bound), oldest first, or nil. Unlike ReadCache it is not
+	// the most recent page, so a pane can be reloaded across exactly
+	// the history it has loaded (used when a suppression rule is
+	// removed). It enriches every row, so call it from a Cmd.
+	ReadCacheRange(channelID ids.ChannelID, oldestTS, newestTS ids.MessageTS) []MessageItem
 
 	// SyncedAt returns the unix-seconds timestamp of the channel's
 	// last authoritative cache-from-network sync, or 0 if never
@@ -247,6 +340,20 @@ type ChannelService interface {
 	// the finder showing local matches only, which is what it showed
 	// before this existed.
 	SearchRemote(query string) []ChannelFinderItem
+
+	// MessagingCapability probes whether channelID can be sent a
+	// message at all. Returns a Cmd whose resolved Msg is
+	// ChannelMessagingCapabilityMsg. Costs a round trip, so only call
+	// it for a channel already known to be an app/bot DM.
+	MessagingCapability(channelID ids.ChannelID) Cmd
+
+	// SetStarred stars or un-stars channelID's conversation in teamID's
+	// workspace (stars.add / stars.remove). The team is the one the
+	// user was LOOKING at when the request was made, not whichever the
+	// backend holds active by the time the command runs. Returns a Cmd
+	// whose resolved Msg is ChannelStarSetMsg; the requesting path
+	// applies the sidebar move optimistically and reverts on the error.
+	SetStarred(teamID ids.TeamID, channelID ids.ChannelID, starred bool) Cmd
 }
 
 // SearchService runs message searches. SearchChannel queries the local
@@ -299,7 +406,7 @@ type DesktopService interface {
 
 	// ReportStatus mirrors the unread state onto the user's configured
 	// status command, if any.
-	ReportStatus(unread, otherUnread int, workspace, title string)
+	ReportStatus(unread, otherUnread, mentions int, workspace, title string)
 }
 
 // EditorService runs the user's external editor over a compose draft,
@@ -325,6 +432,14 @@ type PresenceService interface {
 	// for PresenceSnooze.
 	SetStatus(action PresenceAction, snoozeMinutes int)
 
+	// SetCustomStatus sets the user's own status text and emoji on the
+	// active workspace; expiration is Unix seconds, 0 for no expiry.
+	SetCustomStatus(text, emoji string, expiration int64)
+
+	// RecentStatuses fetches the user's recent statuses in workspace
+	// teamID, newest first. Blocking; call it from a tea.Cmd.
+	RecentStatuses(teamID string) ([]RecentStatus, error)
+
 	// SendTyping broadcasts a typing indicator for channelID. Called off
 	// the Update goroutine.
 	SendTyping(channelID string)
@@ -332,8 +447,23 @@ type PresenceService interface {
 
 // SettingsService persists the user's display preferences.
 type SettingsService interface {
-	SaveTheme(name string, scope ThemeScope)
+	// SaveTheme persists a theme choice. For ThemeScopeWorkspace, teamID
+	// is the workspace the choice belongs to: the one the UI showed when
+	// the user chose. It can differ from the active workspace, which
+	// changes before the UI shows a switch. ThemeScopeGlobal ignores it.
+	SaveTheme(teamID, name string, scope ThemeScope)
 	SaveSidebarWidth(width int)
+}
+
+// SuppressionService holds the rules that hide authors' messages
+// (see SuppressRule), per workspace. Rules is a local read, called
+// whenever a pane takes messages. Add and Remove persist the change
+// (config.toml) and make it effective for notifications and unread
+// marking; on error nothing changed.
+type SuppressionService interface {
+	Rules(teamID string) *Suppression
+	Add(teamID string, rule SuppressRule) error
+	Remove(teamID string, rule SuppressRule) error
 }
 
 // UnreadService reads the unread state the sidebar and workspace rail
@@ -357,6 +487,11 @@ type ProfileService interface {
 	// callers run it from a tea.Cmd with a bounded context. Returns a
 	// *RateLimitedError (wrapped) when Slack rate-limits the request.
 	Profile(ctx context.Context, teamID, userID string) (UserProfile, error)
+	// Cached returns userID's profile if a recent fetch is on hand, with
+	// no network call. The dialog shows it at once and still runs
+	// Profile as a refresh, because parts of a profile (the huddle a
+	// person is in) change faster than the cache's lifetime.
+	Cached(teamID, userID string) (UserProfile, bool)
 }
 
 // WorkspaceService switches the active workspace.
@@ -371,6 +506,21 @@ type AvatarService interface {
 	// Avatar returns the rendered half-block avatar for userID, or ""
 	// while it isn't available yet.
 	Avatar(userID string) string
+	// ReplyAvatar is the small avatar of a thread's reply row, or ""
+	// while it isn't available (or the protocol can't draw one).
+	ReplyAvatar(userID string) string
+}
+
+// SixelAvatarService is an AvatarService that can also hand out an
+// avatar as a sixel image, on a terminal that draws sixel. Optional:
+// the App checks for it, and without it avatars stay half-block there.
+type SixelAvatarService interface {
+	AvatarService
+	// SixelAvatar returns userID's avatar as sixel bytes and the key
+	// that identifies them to the painter, or ok false while it isn't
+	// available. Avatar keeps returning the half-block form, which the
+	// panes draw where the sixel image cannot be (a pane edge cuts it).
+	SixelAvatar(userID string) (key string, bytes []byte, ok bool)
 }
 
 // ImageFetcher downloads and caches remote images for inline rendering
@@ -390,4 +540,10 @@ type ImageFetcher interface {
 	Prerendered(key string, cellTarget image.Point, proto imgpkg.Protocol) (imgpkg.Render, bool)
 	ConfigurePrerender(proto imgpkg.Protocol)
 	ConfigurePrerenderKitty(kr *imgpkg.KittyRenderer)
+	// InvalidatePrerender drops the prerendered encoded-image cache.
+	// The cache is keyed by (key, cellTarget, proto), so a cell-size
+	// change in pixels leaves entries whose encoded bytes no longer
+	// match their cell footprint; the host calls this when it
+	// re-points the image encoders (CellMetricsChangedMsg's handler).
+	InvalidatePrerender()
 }

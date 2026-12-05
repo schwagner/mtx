@@ -25,6 +25,7 @@ import (
 	"golang.design/x/clipboard"
 
 	"github.com/schwagner/mtx/internal/core"
+	"github.com/schwagner/mtx/internal/core/blocks"
 	"github.com/schwagner/mtx/internal/editor"
 	"github.com/schwagner/mtx/internal/ids"
 )
@@ -123,7 +124,7 @@ func (a *App) setChannelMembershipFetcherForTest(fn func(channelID ids.ChannelID
 type wiring struct {
 	upload           func(channelID, threadTS, caption string, attachments []core.PendingAttachment) core.Cmd
 	desktop          core.DesktopServiceFuncs
-	saveTheme        func(name string, scope core.ThemeScope)
+	saveTheme        func(teamID, name string, scope core.ThemeScope)
 	saveSidebarWidth func(width int)
 	readStates       func() map[string]core.ReadState
 	unreadWorkspaces func() []string
@@ -192,15 +193,15 @@ func (a *App) setEditorForTest() {
 	a.SetEditorService(core.NewEditorService(editor.WriteDraft, editor.Edit, editor.TakeDraft))
 }
 
-func (a *App) setStatusReporterForTest(fn func(unread, otherUnread int, workspace, title string)) {
+func (a *App) setStatusReporterForTest(fn func(unread, otherUnread, mentions int, workspace, title string)) {
 	a.setDesktopForTest(func(d *core.DesktopServiceFuncs) { d.ReportStatus = fn })
 }
 
 func (a *App) setStatusSetterForTest(fn func(action core.PresenceAction, snoozeMinutes int)) {
-	a.SetPresenceService(core.NewPresenceService(fn, nil))
+	a.SetPresenceService(core.NewPresenceService(fn, nil, nil, nil))
 }
 
-func (a *App) setThemeSaverForTest(fn func(name string, scope core.ThemeScope)) {
+func (a *App) setThemeSaverForTest(fn func(teamID, name string, scope core.ThemeScope)) {
 	w := rewire(a, func(w *wiring) { w.saveTheme = fn })
 	a.SetSettingsService(core.NewSettingsService(w.saveTheme, w.saveSidebarWidth))
 }
@@ -228,4 +229,22 @@ func (a *App) setWorkspaceSwitcherForTest(fn func(teamID string) tea.Msg) {
 // the K-opened user-profile dialog.
 func (a *App) setProfileFetcherForTest(fn func(ctx context.Context, teamID, userID string) (core.UserProfile, error)) {
 	a.SetProfileService(core.NewProfileService(core.ProfileServiceFuncs{Profile: fn}))
+}
+
+// setAttachmentRemoverForTest wires a MessageService whose only function
+// is chat.deleteAttachment's.
+func (a *App) setAttachmentRemoverForTest(fn core.MessageRemoveAttachmentFunc) {
+	a.SetMessageService(core.NewMessageService(core.MessageServiceFuncs{RemoveAttachment: fn}))
+}
+
+func (a *App) setInteractionPressForTest(fn func(ids.ChannelID, ids.MessageTS, int, string, string, blocks.LegacyAction, bool) error) {
+	a.SetInteractionService(core.NewInteractionService(core.InteractionServiceFuncs{PressAttachmentAction: fn}))
+}
+
+func (a *App) setCommandRunnerForTest(fn func(string, ids.ChannelID, ids.ThreadTS, string, string) error) {
+	a.SetCommandService(core.NewCommandService(core.CommandServiceFuncs{Run: fn}))
+}
+
+func (a *App) setDraftServiceForTest(fns core.DraftServiceFuncs) {
+	a.SetDraftService(core.NewDraftService(fns))
 }

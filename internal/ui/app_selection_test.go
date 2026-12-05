@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -24,23 +25,39 @@ func newTestAppWithMessages(t *testing.T) *App {
 	)
 }
 
-// drainBatch fully expands a tea.Cmd (including nested tea.BatchMsg) and
-// returns all leaf messages. Test-only; ignores nil cmds.
+// drainBatch fully expands a tea.Cmd (including nested tea.BatchMsg and
+// tea.Sequence) and returns all leaf messages, in order. Test-only; ignores
+// nil cmds.
 func drainBatch(cmd tea.Cmd) []tea.Msg {
 	if cmd == nil {
 		return nil
 	}
 	msg := cmd()
-	switch v := msg.(type) {
-	case tea.BatchMsg:
+	if cmds, ok := cmdListOf(msg); ok {
 		var out []tea.Msg
-		for _, c := range v {
+		for _, c := range cmds {
 			out = append(out, drainBatch(c)...)
 		}
 		return out
-	default:
-		return []tea.Msg{msg}
 	}
+	return []tea.Msg{msg}
+}
+
+// cmdListOf reports whether msg is a tea.BatchMsg or tea.Sequence's
+// message (unexported, a []tea.Cmd underneath) and returns its commands.
+func cmdListOf(msg tea.Msg) ([]tea.Cmd, bool) {
+	if msg == nil {
+		return nil, false
+	}
+	v := reflect.ValueOf(msg)
+	if v.Kind() != reflect.Slice || v.Type().Elem() != reflect.TypeOf(tea.Cmd(nil)) {
+		return nil, false
+	}
+	cmds := make([]tea.Cmd, v.Len())
+	for i := range cmds {
+		cmds[i], _ = v.Index(i).Interface().(tea.Cmd)
+	}
+	return cmds, true
 }
 
 func TestApp_DragInMessagesEmitsClipboardAndToast(t *testing.T) {
@@ -156,6 +173,36 @@ func TestApp_PlainClickOnMessageOpensThread(t *testing.T) {
 	}
 }
 
+// With [appearance] click_opens_thread = false (#197), a plain click on
+// a message row only selects it: no thread, no fetch, focus unchanged.
+func TestApp_PlainClickOnMessageSelectsOnlyWhenClickOpensThreadOff(t *testing.T) {
+	a := newTestAppWithMessages(t)
+	a.activeChannelID = "C1"
+	a.SetClickOpensThread(false)
+
+	fetched := false
+	a.setThreadFetcherForTest(func(channelID ids.ChannelID, threadTS ids.ThreadTS) core.Msg {
+		fetched = true
+		return ThreadRepliesLoadedMsg{ThreadTS: string(threadTS), Replies: nil}
+	})
+
+	// Same row as TestApp_PlainClickOnMessageOpensThread: message 0.
+	pressX, pressY := a.layout.sidebarEnd+2, 4
+	_, _ = a.Update(tea.MouseClickMsg{X: pressX, Y: pressY, Button: tea.MouseLeft})
+	_, cmd := a.Update(tea.MouseReleaseMsg{X: pressX, Y: pressY, Button: tea.MouseLeft})
+	_ = drainBatch(cmd)
+
+	if a.threadVisible || fetched {
+		t.Errorf("threadVisible = %v, fetched = %v after click; want neither with click_opens_thread off", a.threadVisible, fetched)
+	}
+	if a.focusedPanel != PanelMessages {
+		t.Errorf("focusedPanel = %v after click; want PanelMessages", a.focusedPanel)
+	}
+	if msg, ok := a.messagepane.SelectedMessage(); !ok || msg.TS != "1.0" {
+		t.Errorf("selected = %+v (ok=%v); want the clicked message 1.0", msg.TS, ok)
+	}
+}
+
 // A click that lands on the channel header chrome (above the first
 // message) must NOT open a thread -- chrome clicks are no-ops. Defends
 // the ClickAt(returns bool) plumbing.
@@ -232,7 +279,7 @@ func TestApp_CopiedMsgShowsToastAndSchedulesClear(t *testing.T) {
 	// produces a CopiedClearMsg type when invoked.
 	// tea.Tick wraps a function; calling it returns a TickMsg-like value.
 	// Easier path: directly send CopiedClearMsg and verify it clears.
-	_, _ = a.Update(statusbar.CopiedClearMsg{})
+	_, _ = a.Update(statusbar.CopiedClearMsg{Seq: a.statusbar.ToastSeq()})
 	if strings.Contains(a.statusbar.View(80), "Copied") {
 		t.Fatalf("status bar still showing toast after CopiedClearMsg")
 	}

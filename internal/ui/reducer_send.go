@@ -7,7 +7,7 @@
 // lives in reducer_threads.go):
 //
 //	NewMessageMsg            - inbound WS event for any channel:
-//	                           edit-echo update, self-send dedup
+//	                           change-echo update, self-send dedup
 //	                           (recorded + early-arrival in-flight
 //	                           guards), append-to-pane, staging a
 //	                           focus-gated read-cursor advance or
@@ -54,6 +54,7 @@ import (
 	"github.com/schwagner/mtx/internal/ids"
 	"github.com/schwagner/mtx/internal/mrkdwn"
 	"github.com/schwagner/mtx/internal/ui/messages"
+	"github.com/schwagner/mtx/internal/ui/messages/blockkit"
 	"github.com/schwagner/mtx/internal/ui/statusbar"
 )
 
@@ -72,6 +73,7 @@ var reduceSend reducerFunc = func(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		// A concurrent compose send can suppress the forward's self-authored
 		// WS echo. Reconcile the HTTP result without touching drafts or
 		// placeholders. AppendMessage deduplicates echoes that arrived first.
+		a.noteForwardStandIn(m.message.TS)
 		for _, mm := range a.modelsForChannel(m.channelID) {
 			mm.AppendMessage(cloneMessageItem(m.message))
 		}
@@ -93,6 +95,7 @@ var reduceSend reducerFunc = func(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		// UpsertSelfSent replaces it with our converted-mrkdwn
 		// text. See internal/ui/messages/model.go for both
 		// methods' contracts.
+		a.selfSend.EndSend(m.ChannelID)
 		if m.Message.TS == "" {
 			return nil, true
 		}
@@ -113,10 +116,14 @@ var reduceSend reducerFunc = func(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		// The chat.postMessage HTTP call failed; roll back the
 		// optimistic placeholder so the user can see the send
 		// didn't go through. A toast surfaces the reason.
+		a.selfSend.EndSend(m.ChannelID)
 		if m.LocalTS != "" {
 			for _, mm := range a.modelsForChannel(m.ChannelID) {
 				mm.RemoveLocalSent(m.LocalTS)
 			}
+		}
+		if cmd := a.sendFailedCmd(m.ChannelID, m.Reason); cmd != nil {
+			return cmd, true
 		}
 		reason := m.Reason
 		return func() tea.Msg {
@@ -217,37 +224,50 @@ var reduceSend reducerFunc = func(a *App, msg tea.Msg) (tea.Cmd, bool) {
 				a.CloseThread()
 			}
 		}
-		return nil, true
+		return a.dropActionPrompt(m.ChannelID, m.TS), true
 	}
 	return nil, false
 }
 
 // reduceNewMessage handles NewMessageMsg. Extracted because the
-// arm is ~100 lines covering five decision branches (edit echo,
-// self-send dedup, early-arrival in-flight guard, the read-state
-// decision for the channel and thread cursors, threads-list dirty
-// bump).
+// arm is ~100 lines covering six decision branches (change echo,
+// self-send dedup, early-arrival in-flight guard, the ephemeral
+// display-only return, the read-state decision for the channel and
+// thread cursors, threads-list dirty bump). The ephemeral branch
+// returns after the message is displayed, before any read-state work.
 func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 	debuglog.Cache("NewMessageMsg: channel=%s ts=%s thread_ts=%s active=%s",
 		m.ChannelID, m.Message.TS, m.Message.ThreadTS, a.activeChannelID)
-	if m.Message.IsEdited {
-		debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=skipped_edit_echo",
+	if m.Changed {
+		debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=applied_change_echo",
 			m.ChannelID, m.Message.TS)
-		// Edit echo: update existing message in place rather than
+		// Change echo (message_changed: an edit, an unfurl, a removed
+		// preview): update the existing message in place rather than
 		// appending. Fan out to every window viewing the channel;
 		// gate on the thread panel's channel for the thread cache
 		// -- avoids touching panes showing a different channel.
 		// This branch must run BEFORE the isSelfSent dedup below,
-		// since edits to messages we recently sent would otherwise
+		// since changes to messages we recently sent would otherwise
 		// be silently dropped (the TS is still in selfSentTSes).
+		// An echo that no longer shows the preview being removed ends
+		// that removal.
+		a.previewRemovalEchoed(m.ChannelID, m.Message)
+		closed := a.closeChangedActionPrompt(m.ChannelID, m.Message)
 		for _, mm := range a.modelsForChannel(m.ChannelID) {
-			mm.UpdateMessageInPlace(m.Message.TS, m.Message.Text)
+			mm.UpdateMessageInPlace(m.Message)
+			// An edit that carries no room keeps the one already held.
+			if m.Message.HuddleRoom != nil {
+				mm.SetHuddleRoom(m.Message.TS, cloneHuddleRoom(m.Message.HuddleRoom))
+			}
 		}
 		if m.ChannelID == a.threadPanel.ChannelID() {
-			a.threadPanel.UpdateMessageInPlace(m.Message.TS, m.Message.Text)
-			a.threadPanel.UpdateParentInPlace(m.Message.TS, m.Message.Text)
+			a.threadPanel.UpdateMessageInPlace(m.Message)
+			a.threadPanel.UpdateParentInPlace(m.Message)
+			if m.Message.HuddleRoom != nil {
+				a.threadPanel.SetHuddleRoom(m.Message.TS, cloneHuddleRoom(m.Message.HuddleRoom))
+			}
 		}
-		return nil
+		return closed
 	}
 	// Skip the WS echo of our own optimistic add. The corresponding
 	// MessageSentMsg / ThreadReplySentMsg already updated the UI
@@ -270,10 +290,19 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 	// Cross-session messages from this user (sent via the official
 	// Slack client while slk is open) do NOT update
 	// lastSelfSendByChannel, so they pass through this guard.
-	if m.Message.UserID != "" && m.Message.UserID == a.currentUserID && a.selfSend.InFlight(m.ChannelID) {
+	// An ephemeral is never an echo of chat.postMessage, so it is exempt.
+	// A forward's echo is never an echo of a compose send, so it is exempt
+	// from the in-flight guard; it must reach the stand-in swap below.
+	standIn := a.takeForwardStandIn(m.Message.TS)
+	if !standIn && !m.Message.Ephemeral && m.Message.UserID != "" && m.Message.UserID == a.currentUserID && a.selfSend.InFlight(m.ChannelID) {
 		debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=skipped_self_send_in_flight",
 			m.ChannelID, m.Message.TS)
 		return nil
+	}
+	// An app's message ends its "working" status in this channel even
+	// when the clearing ai_assistant_status never arrives.
+	if m.Message.UserID != "" {
+		a.typing.ClearBot(m.ChannelID, m.Message.UserID)
 	}
 	// Model writes fan out to EVERY window viewing the channel,
 	// focused or not (Phase 3): visible-but-unfocused windows show
@@ -287,11 +316,15 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 		// sibling models would corrupt on the first in-place
 		// UpdateReaction — clone is the cheap insurance.
 		isBroadcast := m.Message.Subtype == "thread_broadcast"
-		if m.Message.ThreadTS == "" || m.Message.ThreadTS == m.Message.TS || isBroadcast {
+		if standIn {
+			// The real shared message replaces the forward's local
+			// stand-in (AppendMessage would keep the stand-in).
+			mm.UpsertSelfSent(cloneMessageItem(m.Message))
+		} else if m.Message.ThreadTS == "" || m.Message.ThreadTS == m.Message.TS || isBroadcast {
 			mm.AppendMessage(cloneMessageItem(m.Message))
 		}
-		if m.Message.ThreadTS != "" && m.Message.ThreadTS != m.Message.TS {
-			mm.IncrementReplyCount(m.Message.ThreadTS, m.Message.TS)
+		if m.Message.ThreadTS != "" && m.Message.ThreadTS != m.Message.TS && !m.Message.Ephemeral {
+			mm.IncrementReplyCount(m.Message.ThreadTS, m.Message.TS, m.Message.UserID)
 		}
 	}
 	// Route thread replies to the open thread panel keyed on the
@@ -305,14 +338,37 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 	//
 	// Shared with the thread read-cursor gate below, which must not
 	// drift from this one: the message is staged for a read-cursor
-	// advance exactly when it is rendered into the open panel. Whether
-	// that advance is actually issued is decided later, at flush time,
-	// by terminal focus.
+	// advance exactly when it is rendered into the open panel AND that
+	// panel is drawn this frame (threadReplySeen). Whether that
+	// advance is actually issued is decided later, at flush time, by
+	// terminal focus.
 	inOpenThreadPanel := a.threadVisible &&
 		m.ChannelID == a.threadPanel.ChannelID() &&
 		m.Message.ThreadTS == a.threadPanel.ThreadTS()
 	if inOpenThreadPanel {
 		a.threadPanel.AddReply(m.Message)
+	}
+	// Full screen or the stacked layout can leave the channel or the
+	// open thread off screen; an arrival there is unseen and stays
+	// unread.
+	channelDrawn, threadDrawn := a.contentPanesDrawn()
+	threadReplySeen := inOpenThreadPanel && threadDrawn
+	if m.Message.Ephemeral {
+		// Only the current user can see it, and Slack does not know it
+		// as a message in the conversation: no read cursor may land on
+		// its ts (Slack never returns it, so the cursor would sit
+		// behind a ghost), it changes no read state, and it does not
+		// make the threads list dirty. Display only.
+		debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=ephemeral_display_only",
+			m.ChannelID, m.Message.TS)
+		onScreen := inOpenThreadPanel ||
+			(a.view == ViewChannels && m.ChannelID == a.activeChannelID && (m.Message.ThreadTS == "" || m.Message.ThreadTS == m.Message.TS))
+		if onScreen && messages.HasButtonActions(m.Message) {
+			return a.enqueueActionPrompt(actionPromptRef{
+				channelID: m.ChannelID, ts: m.Message.TS, threadTS: m.Message.ThreadTS,
+			})
+		}
+		return nil
 	}
 	isThreadReply := m.Message.ThreadTS != "" && m.Message.ThreadTS != m.Message.TS
 	isBroadcast := m.Message.Subtype == "thread_broadcast"
@@ -323,7 +379,7 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 	// slk-internal focus". Terminal focus is NOT checked here; it
 	// gates the flush (scheduleMarkFlush), so a blurred reply stays
 	// staged until the FocusMsg catch-up.
-	if isThreadReply && inOpenThreadPanel {
+	if isThreadReply && threadReplySeen {
 		a.recordThreadMark(m.ChannelID, m.Message.ThreadTS, m.Message.TS)
 	}
 
@@ -336,6 +392,16 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 			// already happened in the WS handler; force the sidebar and
 			// workspace rail to re-read it.
 			debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=mark_unread",
+				m.ChannelID, m.Message.TS)
+			a.notifyReadStateChanged()
+		case !channelDrawn:
+			// Selected, but full screen or the stacked layout has
+			// another pane on screen. Unseen: stage nothing, so no
+			// later flush marks it read, and show the dot from the
+			// has_unread the WS handler just wrote. It is cleared by the
+			// next channel entry, or by a later arrival the user sees
+			// (a channel mark covers everything before it).
+			debuglog.Cache("NewMessageMsg: channel=%s ts=%s decision=active_hidden_stay_unread",
 				m.ChannelID, m.Message.TS)
 			a.notifyReadStateChanged()
 		case a.terminalFocused:
@@ -363,7 +429,7 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 			a.recordChannelMark(m.ChannelID, m.Message.TS)
 			a.notifyReadStateChanged()
 		}
-	} else if inOpenThreadPanel && a.terminalFocused {
+	} else if threadReplySeen && a.terminalFocused {
 		// On screen and visible: the thread mark staged above clears
 		// it before anything would repaint the dot, the same reason
 		// the channel arm skips the notification.
@@ -407,8 +473,10 @@ func reduceNewMessage(a *App, m NewMessageMsg) tea.Cmd {
 func reduceSendMessage(a *App, m SendMessageMsg) tea.Cmd {
 	// Mark in-flight regardless of whether a sender is wired --
 	// the user's send intent is what controls WS-echo suppression
-	// for self-user messages on this channel.
-	a.selfSend.MarkInFlight(m.ChannelID)
+	// for self-user messages on this channel. BeginSend keeps that
+	// going until the answer lands, however long the send takes.
+	a.selfSend.BeginSend(m.ChannelID)
+	a.recordEmojiInText(m.Text)
 	// Instant-display: append an optimistic placeholder for the
 	// active channel immediately, before the chat.postMessage HTTP
 	// round-trip. The placeholder carries a "local:<n>" TS so the
@@ -431,7 +499,13 @@ func reduceSendMessage(a *App, m SendMessageMsg) tea.Cmd {
 	// placeholder and the swapped message render identically for
 	// the common case (no rich_text_block paragraph quirks).
 	localTS := a.selfSend.NextLocalTS()
-	optimisticText, _ := mrkdwn.Convert(m.Text)
+
+	optimisticText := m.Text
+	block := mrkdwn.Convert(m.Text)
+	if block != nil {
+		optimisticText = blockkit.RichTextToMrkdwn(blockkit.RichTextBlock{Elements: block.Elements})
+	}
+
 	for _, mm := range a.modelsForChannel(m.ChannelID) {
 		mm.AppendMessage(messages.MessageItem{
 			TS:        localTS,

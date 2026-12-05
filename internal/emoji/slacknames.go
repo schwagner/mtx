@@ -26,15 +26,21 @@ import "fmt"
 //     base name and re-attach Slack's "::skin-tone-N" form.
 //  3. Direct alias hit: the name is already a known Slack short_name or
 //     alias — return its canonical form.
-//  4. Fallback: return the name unchanged (unknown name sent verbatim).
+//  4. Codepoint-form name ("1f44d", "1f44d-1f3fd"): return the canonical
+//     shortcode naming the same emoji, so its use ranks that row.
+//  5. Fallback: return the name unchanged (unknown name sent verbatim).
 func CanonicalSlackName(name string, customs map[string]string) string {
 	if _, ok := customs[name]; ok {
 		return name
 	}
-	if base, tone, ok := splitSkinToneSuffix(name); ok {
+	if base, modifier, ok := splitSkinToneSuffix(name); ok {
+		tone, _ := SlackSkinToneNumber(modifier)
 		return fmt.Sprintf("%s::skin-tone-%d", CanonicalSlackName(base, customs), tone)
 	}
 	if canonical, ok := slackNameToCanonical[name]; ok {
+		return canonical
+	}
+	if canonical, ok := CodepointFormCanonicalName(name); ok {
 		return canonical
 	}
 	return name

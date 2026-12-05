@@ -4,14 +4,18 @@ import (
 	"fmt"
 	"image/color"
 	"io"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/rivo/uniseg"
+	bubblesansi "github.com/schwagner/mtx/internal/bubbles/ansi"
+	"github.com/schwagner/mtx/internal/bubbles/entrylist"
 	emojiutil "github.com/schwagner/mtx/internal/emoji"
+	"github.com/schwagner/mtx/internal/linkscheme"
+	"github.com/schwagner/mtx/internal/slackurl"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
 
@@ -24,16 +28,18 @@ var (
 	strikethroughRe = regexp.MustCompile(`~([^~\n]+)~`)
 	inlineCodeRe    = regexp.MustCompile("`([^`\n]+)`")
 	codeBlockRe     = regexp.MustCompile("(?s)```(.+?)```")
+	longFenceRe     = regexp.MustCompile("`{4,}")
 
 	// Slack link patterns: <url|label> or <url>.
-	// linkWithLabelRe matches both http(s) URLs and mailto: addresses
-	// (Slack auto-linkifies typed emails into <mailto:X|X> form). The
-	// scheme restriction means we do NOT match channel mentions
-	// <#CHANNEL_ID|name>, group mentions <!subteam^...|@team>, or
+	// linkWithLabelRe matches URLs whose scheme is in linkscheme (http(s),
+	// ftp(s), sftp, ssh, file, tel, and mailto: addresses, which Slack
+	// auto-linkifies from typed emails into <mailto:X|X> form). The scheme
+	// allowlist means we do NOT match javascript:/data: targets, channel
+	// mentions <#CHANNEL_ID|name>, group mentions <!subteam^...|@team>, or
 	// other Slack-internal angle-bracket forms — those are handled by
 	// dedicated regexes below.
-	linkWithLabelRe = regexp.MustCompile(`<((?:https?://|mailto:)[^|>]+)\|([^>]+)>`)
-	linkBareRe      = regexp.MustCompile(`<((?:https?://|mailto:)[^>]+)>`)
+	linkWithLabelRe = regexp.MustCompile(`<((?:` + linkscheme.Alternation + `)[^|>]+)\|([^>]+)>`)
+	linkBareRe      = regexp.MustCompile(`<((?:` + linkscheme.Alternation + `)[^>]+)>`)
 
 	// Slack user/channel mentions: <@U1234> <#C1234|channel-name>
 	userMentionRe = regexp.MustCompile(`<@([A-Z0-9]+)>`)
@@ -47,12 +53,14 @@ var (
 	// raw <#CID> token.
 	channelMentionRe = regexp.MustCompile(`<#([A-Z0-9]+)(?:\|([^>]+))?>`)
 
-	// Slack date tokens: <!date^TIMESTAMP^FORMAT|FALLBACK> (an optional
-	// ^LINK segment may precede the |). Common in bot/unfurl content
-	// (Linear, Jira, GitHub). We render the precomputed FALLBACK text
-	// (already localized by Slack) rather than re-deriving the date from
-	// the format string. Group 1 is the fallback.
-	dateTokenRe = regexp.MustCompile(`<!date\^[^|>]*\|([^>]*)>`)
+	// Slack date tokens: <!date^TIMESTAMP^FORMAT|FALLBACK> (Slack's
+	// canonical wire form is |FALLBACK|LINK; some senders use a
+	// caret-form ^LINK instead). Common in bot/unfurl content
+	// (Linear, Jira, GitHub, calendar apps). Group 1 is the body
+	// between <!date^ and >; renderDateToken expands the FORMAT
+	// string in the local timezone, falling back to FALLBACK on
+	// malformed input.
+	dateTokenRe = regexp.MustCompile(`<!date\^([^>]*)>`)
 
 	// Slack escapes &, <, > in user-typed text per
 	// https://api.slack.com/reference/surfaces/formatting#escaping.
@@ -109,6 +117,43 @@ func mentionStyle() lipgloss.Style {
 	return lipgloss.NewStyle().
 		Foreground(styles.Primary).
 		Bold(true)
+}
+
+// selfMentionStyle is mentionStyle for a mention that reaches the user.
+func selfMentionStyle() lipgloss.Style {
+	bg, fg := styles.SelfMentionColors()
+	return lipgloss.NewStyle().
+		Background(bg).
+		Foreground(fg).
+		Bold(true)
+}
+
+// SelfMentions is who "me" is when deciding whether a mention reaches
+// the user: their user ID and the usergroups they belong to. The zero
+// value (no UserID) matches nothing, so surfaces that never set it
+// render every mention alike.
+type SelfMentions struct {
+	UserID string
+	Groups map[string]bool // usergroup IDs the user is a member of
+}
+
+// InText reports whether text mentions the user directly, through
+// @here/@channel/@everyone, or through one of their usergroups. It
+// matches the forms renderInlineFormattingWith styles, so a message is
+// highlighted exactly when one of its mentions is.
+func (s SelfMentions) InText(text string) bool {
+	if s.UserID == "" {
+		return false
+	}
+	if strings.Contains(text, "<@"+s.UserID+">") || specialMentionRe.MatchString(text) {
+		return true
+	}
+	for _, m := range usergroupMentionRe.FindAllStringSubmatch(text, -1) {
+		if s.Groups[m[1]] {
+			return true
+		}
+	}
+	return false
 }
 func blockquoteStyle() lipgloss.Style {
 	return lipgloss.NewStyle().
@@ -180,6 +225,62 @@ func osc8Hyperlink(url, label string) string {
 	return "\x1b]8;;" + url + "\x1b\\" + label + "\x1b]8;;\x1b\\"
 }
 
+// channelLinkURL is the internal address a rendered #channel mention
+// carries. The App handles the slack:// scheme: it opens the channel in
+// this workspace, asking to join when the user is not a member. The
+// name travels along so a join can report the channel it is joining;
+// it is not an authority, only a label.
+func channelLinkURL(channelID, name string) string {
+	q := url.Values{"id": {channelID}}
+	if name != "" {
+		q.Set("name", name)
+	}
+	return "slack://channel?" + q.Encode()
+}
+
+// deepLink is a slack:// token as the panes draw and offer it.
+type deepLink struct {
+	url   string // what a click or `o` opens
+	text  string // the text drawn, still entity-escaped as on the wire
+	label string // the wire label decoded, for the link picker ("" when none)
+	kind  string // slackurl.DeepLink.Kind, "" when unparseable
+}
+
+// deepLinkTarget resolves the parts of a <slack://…|label> token. The
+// target loses its &amp; escape (Go's query parser drops a pair holding
+// ';', so the id would vanish). A channel link becomes the channelLinkURL
+// a <#C|name> mention draws, carrying its name so an unjoined channel can
+// be joined; every other kind keeps its own address, which the App opens
+// in-app or refuses (it never reaches the OS).
+//
+// text is left escaped so it is decoded exactly once, wherever the
+// caller decodes the rest of the line: decoded early, a label holding
+// &lt;@U…&gt; would become a mention to the passes after it.
+func deepLinkTarget(raw, label string, userNames, channelNames map[string]string) deepLink {
+	decoded := slackEntityDecoder.Replace(label)
+	dl := deepLink{
+		url:   slackurl.DecodeDeepLink(raw),
+		text:  slackurl.DeepLinkLabel(raw, label, slackurl.MapLookup(userNames), slackurl.MapLookup(channelNames)),
+		label: decoded,
+	}
+	parsed, ok := slackurl.ParseDeepLink(raw)
+	if !ok {
+		return dl
+	}
+	dl.kind = parsed.Kind
+	if parsed.Kind == "channel" && parsed.ID != "" {
+		name := strings.TrimPrefix(decoded, "#")
+		if name == "" {
+			name = channelNames[parsed.ID]
+		}
+		dl.url = channelLinkURL(parsed.ID, name)
+		if dl.label == "" && name != "" {
+			dl.label = "#" + name
+		}
+	}
+	return dl
+}
+
 // reapplyBgAfterResets post-processes ANSI text to re-apply a background
 // color after every ANSI reset sequence (\033[0m). This prevents inline
 // styled text (bold, link, mention) from clearing the outer background
@@ -222,18 +323,19 @@ func wrapLine(buf *strings.Builder, line string, limit int) {
 		return
 	}
 
+	var out strings.Builder
 	currentWidth := 0
 	writeWord := func(w string) {
 		// w may itself be wider than limit; hard-break by display columns.
 		// ansi.Hardwrap is ANSI-aware and grapheme-aware.
 		wWidth := lipgloss.Width(w)
 		if wWidth <= limit {
-			buf.WriteString(w)
+			out.WriteString(w)
 			currentWidth = wWidth
 			return
 		}
 		wrapped := ansi.Hardwrap(w, limit, false)
-		buf.WriteString(wrapped)
+		out.WriteString(wrapped)
 		// Track width of the trailing segment so a following word can
 		// share its line if it fits.
 		if nl := strings.LastIndexByte(wrapped, '\n'); nl >= 0 {
@@ -251,39 +353,88 @@ func wrapLine(buf *strings.Builder, line string, limit int) {
 		}
 		// +1 for the space before the word
 		if currentWidth+1+wordWidth > limit {
-			buf.WriteByte('\n')
+			out.WriteByte('\n')
 			writeWord(word)
 		} else {
-			buf.WriteByte(' ')
-			buf.WriteString(word)
+			out.WriteByte(' ')
+			out.WriteString(word)
 			currentWidth += 1 + wordWidth
 		}
 	}
+	buf.WriteString(reopenOsc8Lines(out.String()))
 }
 
-// ReapplyBgAfterResets is exported for use by other UI packages (e.g. sidebar).
-// Handles both \x1b[m and \x1b[0m reset forms.
-//
-// The `style` argument is one or more ANSI escape sequences (commonly a bg
-// color, or a bg+fg pair) that will be re-emitted after every reset so that
-// inline styled spans don't leak the terminal's defaults through. Callers
-// that only need to restore the background can pass just BgANSI(); callers
-// that also need to restore the foreground (so plain text following a styled
-// span — e.g. the body after a <@user> mention — keeps the theme text color)
-// should pass BgANSI()+FgANSI().
-func ReapplyBgAfterResets(text string, style string) string {
-	if style == "" {
-		return text
+// reopenOsc8Lines makes every line of a wrapped hyperlink carry its own
+// OSC 8 open and close marker. ansi.Hardwrap leaves the original opener
+// on the first segment and the closer on the last, so the middle rows
+// have no marker of their own: ScanOsc8Spans cannot register them and a
+// click falls through to the message. Reopening each row makes every
+// wrapped segment a complete span, with the label - not the pane border
+// or avatar gutter - as its columns.
+func reopenOsc8Lines(s string) string {
+	lines := strings.Split(s, "\n")
+	carry := ""
+	changed := false
+	for i, line := range lines {
+		start := carry
+		active := osc8StateAfter(line, start)
+		if start == "" && active == "" {
+			continue
+		}
+		changed = true
+		var b strings.Builder
+		if start != "" {
+			b.WriteString(osc8Open + start + "\x1b\\")
+		}
+		b.WriteString(line)
+		if active != "" {
+			b.WriteString("\x1b]8;;\x1b\\")
+		}
+		lines[i] = b.String()
+		carry = active
 	}
-	// lipgloss v2 emits the short form, but image renderers and other
-	// ANSI producers may emit the explicit zero form.
-	text = strings.ReplaceAll(text, "\x1b[0m", "\x1b[0m"+style)
-	return strings.ReplaceAll(text, "\x1b[m", "\x1b[m"+style)
+	if !changed {
+		return s
+	}
+	return strings.Join(lines, "\n")
+}
+
+// osc8StateAfter returns the hyperlink open at the end of line, starting
+// with active. An empty URL closes the link.
+func osc8StateAfter(line, active string) string {
+	rest := line
+	for {
+		i := strings.Index(rest, osc8Open)
+		if i < 0 {
+			return active
+		}
+		payload := rest[i+len(osc8Open):]
+		st := strings.Index(payload, "\x1b\\")
+		if st < 0 {
+			return active
+		}
+		if payload[:st] == "" {
+			active = ""
+		} else {
+			active = payload[:st]
+		}
+		rest = payload[st+2:]
+	}
+}
+
+// ReapplyBgAfterResets re-emits style after every SGR reset in text. It
+// delegates to bubblesansi.ReapplyAfterResets, which holds the one
+// implementation and documents the style argument; new code, and anything
+// under internal/bubbles, should call that directly.
+func ReapplyBgAfterResets(text string, style string) string {
+	return bubblesansi.ReapplyAfterResets(text, style)
 }
 
 var (
 	cachedBgANSI              string
 	cachedBgColor             color.Color
+	cachedSolidBgANSI         string
+	cachedSolidBgColor        color.Color
 	cachedSidebarBgANSI       string
 	cachedSidebarBgColor      color.Color
 	cachedFgANSI              string
@@ -292,6 +443,10 @@ var (
 	cachedSidebarFgColor      color.Color
 	cachedSidebarMutedFgANSI  string
 	cachedSidebarMutedFgColor color.Color
+
+	// cachedBgTransparent is the transparent switch the three bg caches
+	// above were filled under: bgANSIFor(NoColor) depends on it.
+	cachedBgTransparent bool
 
 	// Selection-tint ANSI cache, focused/unfocused. Recomputed when
 	// the underlying SelectionTintColor changes (via Apply()).
@@ -347,13 +502,53 @@ func SelectionTintBgANSI(focused bool) string {
 // makes ANSI 16 bg params like "40" safe to substitute — a naive
 // substring replacement would collide with literal digits in content
 // and with 256-color sub-arguments such as "38;5;40".
+//
+// With the transparent background on, the base spans carry no bg token
+// at all, and a reset drops the row back to the default background. So
+// the default-bg escape ("49", from BgANSI) is swapped for the tint, and
+// the tint is also put at the start and after every reset.
 func RepaintBgToSelectionTint(s string, focused bool) string {
+	return repaintBg(s, SelectionTintBgANSI(focused))
+}
+
+// RepaintBgToMentionTint is RepaintBgToSelectionTint for the
+// highlight of a message that mentions the user.
+func RepaintBgToMentionTint(s string) string {
+	return repaintBg(s, MentionTintBgANSI())
+}
+
+// MentionTintBgANSI returns the background ANSI for a row that mentions
+// the user.
+func MentionTintBgANSI() string {
+	return bgANSIFor(styles.MentionHighlightBg())
+}
+
+// MarginBgANSI returns the background for the blank cells a sixel
+// avatar's cursor advance leaves right of and below the image: the
+// selected row's tint, a mention row's tint, or the theme background.
+func MarginBgANSI(selected, focused, mentionsSelf bool) string {
+	if selected {
+		return SelectionTintBgANSI(focused)
+	}
+	if mentionsSelf {
+		return MentionTintBgANSI()
+	}
+	return BgANSI()
+}
+
+// repaintBg is RepaintBgToSelectionTint for any tint, given as its bg
+// ANSI escape (bgANSIFor).
+func repaintBg(s, tint string) string {
 	from := bgSGRParams(BgANSI())
-	to := bgSGRParams(SelectionTintBgANSI(focused))
+	to := bgSGRParams(tint)
 	if from == "" || from == to {
 		return s
 	}
-	return substituteBgSGR(s, from, to)
+	s = substituteBgSGR(s, from, to)
+	if styles.TransparentBackground() {
+		s = tint + bubblesansi.ReapplyAfterResets(s, tint)
+	}
+	return s
 }
 
 // bgSGRParams strips the "\x1b[" prefix and "m" suffix from a bg ANSI
@@ -493,10 +688,11 @@ func splitSGRParams(params string) []sgrParam {
 }
 
 // isBasicBgParam reports whether s is a single SGR parameter representing
-// a basic 16-color background: "40"–"47" or "100"–"107".
+// a basic 16-color background ("40"–"47" or "100"–"107") or the default
+// background ("49", what BgANSI is with the transparent background on).
 func isBasicBgParam(s string) bool {
 	switch s {
-	case "40", "41", "42", "43", "44", "45", "46", "47",
+	case "40", "41", "42", "43", "44", "45", "46", "47", "49",
 		"100", "101", "102", "103", "104", "105", "106", "107":
 		return true
 	}
@@ -508,7 +704,16 @@ func isBasicBgParam(s string) bool {
 // \x1b[100m–\x1b[107m) so the user's terminal palette is honored.
 // For ansi.IndexedColor it emits the 256-color form (\x1b[48;5;Nm).
 // Otherwise it falls back to truecolor (\x1b[48;2;R;G;Bm).
+//
+// With the transparent background on, lipgloss.NoColor (what the base
+// colours are then) is the default background, \x1b[49m. Without that
+// check it would fall through to RGBA, which is all zeros, and paint
+// black. With the option off it does fall through, as before, so a
+// theme colour that doesn't parse renders the same as it always did.
 func bgANSIFor(c color.Color) string {
+	if _, ok := c.(lipgloss.NoColor); ok && styles.TransparentBackground() {
+		return "\x1b[49m"
+	}
 	switch v := c.(type) {
 	case ansi.BasicColor:
 		if v < 8 {
@@ -547,6 +752,7 @@ func fgANSIFor(c color.Color) string {
 // Exported so sidebar and other packages can use it.
 // The result is cached and only recomputed when the background color changes.
 func BgANSI() string {
+	syncBgCaches()
 	bg := styles.Background
 	if bg == cachedBgColor && cachedBgANSI != "" {
 		return cachedBgANSI
@@ -556,6 +762,29 @@ func BgANSI() string {
 	return cachedBgANSI
 }
 
+// syncBgCaches drops the bg escape caches when the transparent switch
+// changed since they were filled, since the escape for a NoColor
+// background depends on it.
+func syncBgCaches() {
+	if on := styles.TransparentBackground(); on != cachedBgTransparent {
+		cachedBgANSI, cachedSolidBgANSI, cachedSidebarBgANSI = "", "", ""
+		cachedBgTransparent = on
+	}
+}
+
+// SolidBgANSI is BgANSI for surfaces that keep the theme's background
+// with the transparent background on (dialogs). Same as BgANSI when off.
+func SolidBgANSI() string {
+	syncBgCaches()
+	bg := styles.ThemeBackground()
+	if bg == cachedSolidBgColor && cachedSolidBgANSI != "" {
+		return cachedSolidBgANSI
+	}
+	cachedSolidBgANSI = bgANSIFor(bg)
+	cachedSolidBgColor = bg
+	return cachedSolidBgANSI
+}
+
 // SidebarBgANSI returns the ANSI escape sequence for the current theme's
 // sidebar background. The sidebar uses this instead of BgANSI so that
 // inline-styled glyphs (private/DM prefixes, cursor, unread dots) re-apply
@@ -563,6 +792,7 @@ func BgANSI() string {
 // the message-pane background through (most visible on themes like
 // Slack Default where the sidebar bg differs from the message bg).
 func SidebarBgANSI() string {
+	syncBgCaches()
 	bg := styles.SidebarBackground
 	if bg == cachedSidebarBgColor && cachedSidebarBgANSI != "" {
 		return cachedSidebarBgANSI
@@ -616,6 +846,15 @@ func SidebarMutedFgANSI() string {
 	return cachedSidebarMutedFgANSI
 }
 
+// SidebarSelectedANSI is the bg+fg escape of the sidebar's selected pill,
+// "" when the theme sets no sidebar_selected_bg.
+func SidebarSelectedANSI() string {
+	if styles.SidebarSelectedBg == nil {
+		return ""
+	}
+	return bgANSIFor(styles.SidebarSelectedBg) + fgANSIFor(styles.SidebarSelectedFg)
+}
+
 // RenderSlackMarkdownOpts extends the legacy 3-arg RenderSlackMarkdown
 // signature with optional emoji-image rendering. When PlaceCtx.Fetcher
 // is non-nil AND emoji.ImageModeActive() returns true, emoji are
@@ -630,19 +869,25 @@ type RenderSlackMarkdownOpts struct {
 	UserNames    map[string]string
 	ChannelNames map[string]string
 	UserGroups   map[string]string
+	Self         SelfMentions // mentions reaching the user get selfMentionStyle
 
 	// Emoji-image opts (zero values disable the image path).
 	PlaceCtx     emojiutil.PlaceContext
 	EmojiCells   int                      // 0 falls back to 2
 	Customs      map[string]string        // workspace custom emoji map; may be nil
 	EmojiFlushes *[]func(io.Writer) error // append-only; may be nil
+	// InlineSixel places emoji as sixel images inside the text
+	// (message bodies on a sixel terminal). nil keeps the glyph/text or
+	// kitty path.
+	InlineSixel *emojiutil.InlineSixel
 
-	// Width is the content width the result will be wrapped to, and is
-	// used only by the code-block path: a fenced block is hard-wrapped
-	// and padded to exactly this width so every one of its lines
-	// carries the surface background edge to edge, the way Slack draws
-	// one. 0 leaves the old behaviour (block as wide as its longest
-	// line, ragged right edge).
+	// Width is the content width the result will be wrapped to. A
+	// fenced code block is hard-wrapped and padded to exactly this width
+	// so every one of its lines carries the surface background edge to
+	// edge, the way Slack draws one. A quoted line is word-wrapped to the
+	// width left after its bar, so every wrapped row gets a bar. 0 leaves
+	// both unwrapped (the code block as wide as its longest line, the
+	// quote as one row).
 	Width int
 }
 
@@ -662,6 +907,20 @@ func RenderSlackMarkdown(text string, userNames map[string]string, channelNames 
 		UserNames:    userNames,
 		ChannelNames: channelNames,
 	})
+}
+
+// renderCodeBlock styles code as a code block. A width above 2 makes
+// the block exactly width columns wide: the code is hard-wrapped before
+// styling so WordWrap never reflows it as prose (breaking at word
+// boundaries would move code tokens), and the width, which includes one
+// padding column on each side, extends the surface background across
+// the line. Width 0 sizes the block to its longest line.
+func renderCodeBlock(code string, width int) string {
+	if width > 2 {
+		code = ansi.Hardwrap(code, width-2, false)
+		return codeBlockStyle().Width(width).Render(code)
+	}
+	return codeBlockStyle().Render(code)
 }
 
 // RenderSlackMarkdownWith is the full-featured entry point. See
@@ -684,33 +943,49 @@ func RenderSlackMarkdownWith(text string, opts RenderSlackMarkdownOpts) string {
 		} else {
 			inner = strings.TrimSuffix(inner, "\n")
 		}
-		// Hard-wrap before styling so WordWrap never reflows code as
-		// prose. Width includes one padding column on each side; setting
-		// it on the style extends the surface background across the line.
-		// Breaking at word boundaries would move code tokens.
-		if w := opts.Width; w > 2 {
-			inner = ansi.Hardwrap(inner, w-2, false)
-			return "\n" + codeBlockStyle().Width(w).Render(inner) + "\n"
-		}
-		return "\n" + codeBlockStyle().Render(inner) + "\n"
+		return "\n" + renderCodeBlock(inner, opts.Width) + "\n"
 	})
 
-	// Process line by line for blockquotes
+	// Process line by line for lists and blockquotes
 	lines := strings.Split(text, "\n")
 	var result []string
 	for _, line := range lines {
-		if strings.HasPrefix(line, "&gt; ") || strings.HasPrefix(line, "> ") {
-			quoted := strings.TrimPrefix(line, "&gt; ")
-			quoted = strings.TrimPrefix(quoted, "> ")
-			quoted = slackEntityDecoder.Replace(quoted)
-			line = blockquoteStyle().Render(quoted)
-		} else {
-			line = renderInlineFormattingWith(line, opts)
-			// Decode Slack-escaped entities after markup regexes have
-			// consumed legitimate <...> markers, so escaped user input
-			// (e.g. literal "<@U1>") doesn't become a fake mention.
-			line = slackEntityDecoder.Replace(line)
+		quoteLevel := 0
+		for strings.HasPrefix(line, "> ") {
+			quoteLevel += 1
+			line = strings.TrimPrefix(line, "> ")
 		}
+
+		noIndent := line
+		var indent strings.Builder
+		for strings.HasPrefix(noIndent, "  ") {
+			noIndent = strings.TrimPrefix(noIndent, "  ")
+			indent.WriteString("  ")
+		}
+		if strings.HasPrefix(noIndent, "- ") || strings.HasPrefix(noIndent, "* ") {
+			// Rebuild the list item, but with a properly rendered list indicator
+			line = indent.String() + "• " + noIndent[2:]
+		}
+
+		line = renderInlineFormattingWith(line, opts)
+		if quoteLevel > 0 {
+			// Inline spans end in a reset that would drop the rest of
+			// the quote out of its muted color.
+			line = ReapplyBgAfterResets(line, fgANSIFor(styles.TextMuted))
+			// Wrap before drawing the bar so every wrapped row gets one;
+			// the body wrap that runs later would continue the quote
+			// without it. The bar and its padding take two columns.
+			if w := opts.Width; w > quoteLevel*2 {
+				line = WordWrap(line, w-quoteLevel*2)
+			}
+			for range quoteLevel {
+				line = blockquoteStyle().Render(line)
+			}
+		}
+		// Decode Slack-escaped entities after markup regexes have
+		// consumed legitimate <...> markers, so escaped user input
+		// (e.g. literal "<@U1>") doesn't become a fake mention.
+		line = slackEntityDecoder.Replace(line)
 		result = append(result, line)
 	}
 
@@ -763,8 +1038,32 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 	// duplicated noise on every labeled link.
 	text = linkWithLabelRe.ReplaceAllStringFunc(text, func(match string) string {
 		parts := linkWithLabelRe.FindStringSubmatch(match)
-		url, label := parts[1], parts[2]
+		// Decode the label's entities here: linkStyle underlines each
+		// rune separately, so the line-level slackEntityDecoder pass
+		// below can no longer see "&amp;" once it is styled.
+		url, label := parts[1], slackEntityDecoder.Replace(parts[2])
 		return osc8Hyperlink(url, linkStyle().Render(label))
+	})
+
+	// slack:// deep links (Jira's <slack://user?team=T&amp;id=U|@Name>,
+	// an incident bot's <slack://channel?…|#name>): the label, linked
+	// to an address the App opens in-app (deepLinkTarget). Not in
+	// linkscheme, so the passes above and below leave them alone.
+	// Runs before the mention passes, which cannot match inside the
+	// label: it is still escaped (&lt;@U…&gt;) or drawn per rune.
+	text = slackurl.DeepLinkTokenRe.ReplaceAllStringFunc(text, func(match string) string {
+		parts := slackurl.DeepLinkTokenRe.FindStringSubmatch(match)
+		dl := deepLinkTarget(parts[1], parts[2], userNames, channelNames)
+		if dl.kind == "user" || dl.kind == "channel" {
+			// One span: the line-level decode below still sees its
+			// entities, and decodes them once.
+			return osc8Hyperlink(dl.url, mentionStyle().Render(dl.text))
+		}
+		// Decoded here, as for <url|label>: linkStyle underlines each
+		// rune separately, so the line-level pass can no longer see an
+		// entity once it is styled. The decoded text is drawn per rune
+		// too, so no later markup pass can match inside it.
+		return osc8Hyperlink(dl.url, linkStyle().Render(slackEntityDecoder.Replace(dl.text)))
 	})
 
 	// Bare links: <url> -> url, wrapped in OSC 8 so it's clickable.
@@ -777,11 +1076,10 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 		return osc8Hyperlink(url, linkStyle().Render(visible))
 	})
 
-	// Date tokens: <!date^TS^FORMAT|FALLBACK> -> FALLBACK. Done before
-	// channel/user mentions; the token never contains <#/<@ forms.
-	text = dateTokenRe.ReplaceAllStringFunc(text, func(match string) string {
-		return dateTokenRe.FindStringSubmatch(match)[1]
-	})
+	// Date tokens: <!date^TS^FORMAT|FALLBACK> -> local-formatted date.
+	// Done before channel/user mentions; the token never contains
+	// <#/<@ forms.
+	text = dateTokenRe.ReplaceAllStringFunc(text, renderDateToken)
 
 	// Usergroup mentions: <!subteam^SID|@label> -> @label, or bare
 	// <!subteam^SID> -> @handle via the workspace-scoped usergroup map
@@ -789,7 +1087,11 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 	// with FlattenMrkdwn (flatten.go).
 	text = usergroupMentionRe.ReplaceAllStringFunc(text, func(match string) string {
 		groups := usergroupMentionRe.FindStringSubmatch(match)
-		return mentionStyle().Render(usergroupDisplay(opts.UserGroups, groups[1], groups[2]))
+		style := mentionStyle()
+		if opts.Self.UserID != "" && opts.Self.Groups[groups[1]] {
+			style = selfMentionStyle()
+		}
+		return style.Render(usergroupDisplay(opts.UserGroups, groups[1], groups[2]))
 	})
 
 	// Broadcast mentions: <!here> / <!channel> / <!everyone> (labels,
@@ -798,13 +1100,22 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 	// FlattenMrkdwn (flatten.go). Runs after the date and subteam
 	// passes so their `<!...>` forms are already consumed.
 	text = specialMentionRe.ReplaceAllStringFunc(text, func(match string) string {
-		return mentionStyle().Render("@" + specialMentionRe.FindStringSubmatch(match)[1])
+		style := mentionStyle()
+		if opts.Self.UserID != "" {
+			style = selfMentionStyle()
+		}
+		return style.Render("@" + specialMentionRe.FindStringSubmatch(match)[1])
 	})
 
 	// Channel mentions: <#C1234|channel-name> -> #channel-name, or
 	// <#C1234> -> #resolved-name (via channelNames map). When the
 	// channel can't be resolved we render "#unknown" so the user sees
 	// something readable rather than the raw <#CID> token.
+	//
+	// The label is also an OSC 8 hyperlink to an internal slack://
+	// address: clicking a channel name opens the conversation (or
+	// offers to join it), rather than doing nothing. The App owns that
+	// scheme; it never reaches the OS launcher.
 	text = channelMentionRe.ReplaceAllStringFunc(text, func(match string) string {
 		groups := channelMentionRe.FindStringSubmatch(match)
 		channelID := groups[1]
@@ -820,7 +1131,7 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 		if name == "" {
 			name = "unknown"
 		}
-		return mentionStyle().Render("#" + name)
+		return osc8Hyperlink(channelLinkURL(channelID, name), mentionStyle().Render("#"+name))
 	})
 
 	// User mentions: <@U1234> -> @DisplayName (or @U1234 if not resolved)
@@ -831,6 +1142,9 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 			if resolved, ok := userNames[userID]; ok {
 				name = resolved
 			}
+		}
+		if userID == opts.Self.UserID {
+			return selfMentionStyle().Render("@" + name)
 		}
 		return mentionStyle().Render("@" + name)
 	})
@@ -854,14 +1168,92 @@ func renderInlineFormattingWith(text string, opts RenderSlackMarkdownOpts) strin
 	// routes them to the correct per-tone Slack CDN asset. The
 	// old StripSkinToneFromText call was a glyph-rendering width
 	// workaround that doesn't apply to kitty-image placements.
-	if emojiutil.ImageModeActive() && opts.PlaceCtx.Fetcher != nil {
-		tokens := emojiutil.ResolveEmojiToTokens(text, opts.Customs)
-		text = renderEmojiTokensInline(tokens, opts.PlaceCtx, opts.EmojiCells, opts.EmojiFlushes)
-	} else {
-		text = emojiutil.ResolveShortcodesInText(emojiutil.StripSkinToneFromText(text))
-	}
+	return renderEmojiWith(text, opts)
+}
 
-	return text
+// renderEmojiWith shares emoji placement between mrkdwn and plain-text labels.
+func renderEmojiWith(text string, opts RenderSlackMarkdownOpts) string {
+	render := func(s string) string {
+		if opts.InlineSixel != nil {
+			return renderEmojiTokensSixel(emojiutil.ResolveEmojiToTokens(s, opts.Customs), opts.InlineSixel, opts.Customs)
+		}
+		if emojiutil.ImageModeActive() && opts.PlaceCtx.Fetcher != nil {
+			tokens := emojiutil.ResolveEmojiToTokens(s, opts.Customs)
+			return renderEmojiTokensInline(tokens, opts.PlaceCtx, opts.EmojiCells, opts.EmojiFlushes)
+		}
+		return emojiutil.ResolveShortcodesInText(emojiutil.StripSkinToneFromText(s))
+	}
+	// OSC 8 targets are machine text: a shortcode-looking path segment
+	// there must not become an emoji (or, worse, an image marker).
+	// Resolve only the visible text between the escape sequences.
+	return mapOutsideOsc8(text, render)
+}
+
+// mapOutsideOsc8 applies fn to the visible text of s, copying every OSC
+// 8 control sequence (the opener carrying its URL and the closer)
+// verbatim. A link's label is visible text and is mapped.
+func mapOutsideOsc8(s string, fn func(string) string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(s, osc8Open)
+		if i < 0 {
+			b.WriteString(fn(s))
+			return b.String()
+		}
+		b.WriteString(fn(s[:i]))
+		rest := s[i+len(osc8Open):]
+		st := strings.Index(rest, "\x1b\\")
+		bel := strings.IndexByte(rest, '\a')
+		end, termLen := -1, 0
+		switch {
+		case st >= 0 && (bel < 0 || st < bel):
+			end, termLen = st, 2
+		case bel >= 0:
+			end, termLen = bel, 1
+		}
+		if end < 0 {
+			// Unterminated sequence: leave the rest untouched rather
+			// than risk rewriting a target.
+			b.WriteString(s[i:])
+			return b.String()
+		}
+		b.WriteString(s[i : i+len(osc8Open)+end+termLen])
+		s = rest[end+termLen:]
+	}
+}
+
+// renderEmojiTokensSixel writes a marker for each custom emoji the sink
+// can place as a sixel image. Everything else keeps its glyph or text:
+// standard emoji have Unicode glyphs and read better as glyphs, and an
+// unresolved name or failed image must stay readable.
+func renderEmojiTokensSixel(tokens []emojiutil.Token, sink *emojiutil.InlineSixel, customs map[string]string) string {
+	var b strings.Builder
+	for _, tok := range tokens {
+		if tok.Kind == emojiutil.TokenEmoji && isCustomEmojiToken(tok.Text, customs) {
+			if marker, ok := sink.Place(tok.URL); ok {
+				b.WriteString(marker)
+				continue
+			}
+		}
+		b.WriteString(emojiutil.ResolveShortcodesInText(emojiutil.StripSkinToneFromText(tok.Text)))
+	}
+	return b.String()
+}
+
+// isCustomEmojiToken reports whether a token's source text is a
+// workspace custom-emoji shortcode. A toned spelling keeps its
+// "::skin-tone-N" suffix, so the base name is what the customs map
+// holds.
+func isCustomEmojiToken(text string, customs map[string]string) bool {
+	if len(customs) == 0 || len(text) < 2 || text[0] != ':' || text[len(text)-1] != ':' {
+		return false
+	}
+	name := strings.Trim(text, ":")
+	if i := strings.Index(name, "::"); i >= 0 {
+		name = name[:i]
+	}
+	_, ok := customs[name]
+	return ok
 }
 
 // renderEmojiTokensInline walks a Token stream and returns the
@@ -895,6 +1287,10 @@ func renderEmojiTokensInline(
 				placement, flush, ok := emojiutil.Place(placeCtx, tok.URL, cells)
 				if ok {
 					b.WriteString(placement)
+					// The image ends in "default foreground", not a reset.
+					if strings.HasSuffix(placement, "\x1b[39m") {
+						b.WriteString(FgANSI())
+					}
 					if flush != nil && flushes != nil {
 						*flushes = append(*flushes, flush)
 					}
@@ -921,10 +1317,13 @@ func SlackMrkdwnToCommonMark(text string, userNames map[string]string, channelNa
 // a workspace-scoped Slack usergroup map for resolving bare subteam IDs.
 func SlackMrkdwnToCommonMarkWithUserGroups(text string, userNames map[string]string, channelNames map[string]string, userGroups map[string]string) string {
 	// Protect code blocks: extract, convert, and replace with placeholders.
+	// Fences longer than three backticks go first, kept whole with their
+	// own length, so a ``` inside one (MessageTextSource fences a table
+	// cell holding ``` this way) neither closes it nor opens a block.
 	var codeBlocks []string
+	text = protectLongFences(text, &codeBlocks)
 	text = codeBlockRe.ReplaceAllStringFunc(text, func(match string) string {
-		inner := codeBlockRe.FindStringSubmatch(match)[1]
-		inner = strings.TrimSpace(inner)
+		inner := trimCodeBlock(codeBlockRe.FindStringSubmatch(match)[1])
 		placeholder := fmt.Sprintf("\x00CB%d\x00", len(codeBlocks))
 		codeBlocks = append(codeBlocks, "```\n"+inner+"\n```")
 		return placeholder
@@ -942,9 +1341,9 @@ func SlackMrkdwnToCommonMarkWithUserGroups(text string, userNames map[string]str
 	lines := strings.Split(text, "\n")
 	var result []string
 	for _, line := range lines {
-		if strings.HasPrefix(line, "&gt; ") || strings.HasPrefix(line, "> ") {
-			quoted := strings.TrimPrefix(line, "&gt; ")
-			quoted = strings.TrimPrefix(quoted, "> ")
+		if strings.HasPrefix(line, "> ") {
+			quoted := strings.TrimPrefix(line, "> ")
+			quoted = slackMrkdwnToCommonMarkInline(quoted, userNames, channelNames, userGroups)
 			quoted = slackEntityDecoder.Replace(quoted)
 			line = "> " + quoted
 		} else {
@@ -968,6 +1367,60 @@ func SlackMrkdwnToCommonMarkWithUserGroups(text string, userNames map[string]str
 	return output
 }
 
+// trimCodeBlock drops the blank lines around a code block's content and
+// any spaces after the opening fence, but keeps the indentation of its
+// first line when that line starts after a newline: a table's
+// right-aligned header row begins with spaces.
+func trimCodeBlock(inner string) string {
+	inner = strings.TrimRight(inner, " \t\r\n")
+	dropped := false
+	for {
+		line, rest, ok := strings.Cut(inner, "\n")
+		if !ok || strings.TrimSpace(line) != "" {
+			break
+		}
+		inner, dropped = rest, true
+	}
+	if !dropped {
+		inner = strings.TrimLeft(inner, " \t")
+	}
+	return inner
+}
+
+// protectLongFences replaces each code block fenced by four or more
+// backticks, up to the next backtick run at least as long (the CommonMark
+// rule), with a \x00CBn\x00 placeholder whose block it appends to
+// blocks. An unclosed fence is left as text.
+func protectLongFences(text string, blocks *[]string) string {
+	var b strings.Builder
+	for {
+		open := longFenceRe.FindStringIndex(text)
+		if open == nil {
+			break
+		}
+		n := open[1] - open[0]
+		rest := text[open[1]:]
+		closeAt, closeEnd := -1, -1
+		for _, m := range longFenceRe.FindAllStringIndex(rest, -1) {
+			if m[1]-m[0] >= n {
+				closeAt, closeEnd = m[0], m[1]
+				break
+			}
+		}
+		if closeAt < 0 {
+			break
+		}
+		fence := strings.Repeat("`", n)
+		inner := trimCodeBlock(rest[:closeAt])
+		b.WriteString(text[:open[0]])
+		fmt.Fprintf(&b, "\x00CB%d\x00", len(*blocks))
+		*blocks = append(*blocks, fence+"\n"+inner+"\n"+fence)
+		text = rest[closeEnd:]
+	}
+	b.WriteString(text)
+	return b.String()
+}
+
 // slackMrkdwnToCommonMarkInline converts inline Slack formatting tokens
 // to their CommonMark equivalents without any ANSI styling.
 func slackMrkdwnToCommonMarkInline(text string, userNames map[string]string, channelNames map[string]string, userGroups map[string]string) string {
@@ -984,6 +1437,13 @@ func slackMrkdwnToCommonMarkInline(text string, userNames map[string]string, cha
 	text = linkBareRe.ReplaceAllStringFunc(text, func(match string) string {
 		url := linkBareRe.FindStringSubmatch(match)[1]
 		return strings.TrimPrefix(url, "mailto:")
+	})
+
+	// A slack:// deep link means nothing outside a Slack client: keep
+	// only what it reads as.
+	text = slackurl.DeepLinkTokenRe.ReplaceAllStringFunc(text, func(match string) string {
+		parts := slackurl.DeepLinkTokenRe.FindStringSubmatch(match)
+		return slackurl.DeepLinkLabel(parts[1], parts[2], slackurl.MapLookup(userNames), slackurl.MapLookup(channelNames))
 	})
 
 	text = channelMentionRe.ReplaceAllStringFunc(text, func(match string) string {
@@ -1108,134 +1568,26 @@ func isItalicWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// plainLine pairs an ANSI-stripped line with a column→byte index. Bytes
-// has length `displayWidth + 1`; for each visible column c in
-// [0, displayWidth), Bytes[c] is the byte offset in Text where the
-// grapheme cluster occupying column c starts. Bytes[displayWidth] is
-// always len(Text) — a sentinel for clean slicing.
-//
-// Slicing columns [from, to) is `Text[Bytes[from]:Bytes[to]]`. This
-// preserves multi-rune clusters (ZWJ sequences, skin-tone modifiers,
-// variation selectors) intact so clipboard text reads as written.
-//
-// Wide clusters (W>1) span multiple columns whose Bytes entries point
-// at the SAME starting byte offset. Slicing into the middle of a wide
-// cluster simply slices to the end of the cluster's columns; the
-// resulting bytes never split a cluster.
-//
-// Zero-width clusters (combining marks, ZWJ joiners as standalone
-// clusters) are appended to Text but do not consume a column. Their
-// bytes attach to whatever column comes next (or to the column before
-// when they trail a base cluster, since the next Bytes[] entry already
-// points past them).
-type plainLine struct {
-	Text  string
-	Bytes []int
-}
+// plainLine is the ANSI-stripped, column-aligned mirror of one rendered
+// row. It lives in internal/bubbles/entrylist since Phase 3; these names
+// remain for the messages package's existing callers.
+type plainLine = entrylist.PlainLine
 
-// plainLines returns column-aligned plain mirrors of each line in s.
-// See `plainLine` for the shape and slicing contract.
-//
-// Width measurement uses uniseg.Graphemes.Width() — the same model
-// (wcwidth-style cell counting) that drives the rest of the messages
-// pipeline. Custom emoji whose actual terminal width disagrees with
-// uniseg's reported width may be off by one column; that's acceptable
-// for selection: the worst case is a one-cell drift between the
-// visible highlight and the underlying text, never a crash.
-func plainLines(s string) []plainLine {
-	stripped := ansi.Strip(s)
-	rawLines := strings.Split(stripped, "\n")
-	out := make([]plainLine, len(rawLines))
-	for i, line := range rawLines {
-		out[i] = buildPlainLine(line)
-	}
-	return out
-}
+func plainLines(s string) []plainLine               { return entrylist.PlainLines(s) }
+func displayWidthOfPlain(p plainLine) int           { return entrylist.DisplayWidth(p) }
+func sliceColumns(p plainLine, from, to int) string { return entrylist.SliceColumns(p, from, to) }
 
-// buildPlainLine walks the grapheme clusters of `line` and constructs
-// the (Text, Bytes) pair. Text is line itself (already ANSI-stripped);
-// we only need to compute the column→byte map.
-func buildPlainLine(line string) plainLine {
-	if line == "" {
-		return plainLine{Text: "", Bytes: []int{0}}
-	}
-	// Use the grapheme-only iterator (FirstGraphemeClusterInString)
-	// instead of uniseg.NewGraphemes/.Next(): the latter runs uniseg's
-	// full StepString state machine, which also computes word/sentence/
-	// line-break boundaries we never use. That sentence-break work was
-	// ~67% of a full buildCache (the ~500ms thread-open / channel-switch
-	// rebuild). The grapheme cluster boundaries and widths produced are
-	// identical (verified by TestBuildPlainLine_MatchesUnisegGraphemes).
-	bytesMap := make([]int, 0, len(line))
-	byteOffset := 0
-	state := -1
-	rest := line
-	for len(rest) > 0 {
-		var cluster string
-		var w int
-		cluster, rest, w, state = uniseg.FirstGraphemeClusterInString(rest, state)
-		if w <= 0 {
-			// Zero-width cluster: bytes go into Text but no column is
-			// produced. The byte offset advances; the next W>0 cluster
-			// will record its starting byte at the post-advanced offset
-			// (so leading combining marks attach to the next column,
-			// and trailing combining marks attach to the previous one
-			// because the next Bytes[] entry already points past them).
-			byteOffset += len(cluster)
-			continue
-		}
-		// Wide cluster spans w columns, all pointing at the same byte
-		// offset (the start of this cluster).
-		for k := 0; k < w; k++ {
-			bytesMap = append(bytesMap, byteOffset)
-		}
-		byteOffset += len(cluster)
-	}
-	// Final sentinel: byte offset just past everything in `line`.
-	bytesMap = append(bytesMap, len(line))
-	return plainLine{Text: line, Bytes: bytesMap}
-}
-
-// displayWidthOfPlain returns the display column count of a plainLine.
-func displayWidthOfPlain(p plainLine) int {
-	if len(p.Bytes) == 0 {
-		return 0
-	}
-	return len(p.Bytes) - 1
-}
-
-// sliceColumns returns the substring covering display columns [from, to)
-// of a plainLine. Out-of-range arguments are clamped. Slicing into the
-// middle of a wide cluster includes the entire cluster (because the
-// columns share a byte offset); this is by design — clipboard text
-// reads as written.
-func sliceColumns(p plainLine, from, to int) string {
-	width := displayWidthOfPlain(p)
-	if from < 0 {
-		from = 0
-	}
-	if to > width {
-		to = width
-	}
-	if from >= to {
-		return ""
-	}
-	return p.Text[p.Bytes[from]:p.Bytes[to]]
-}
-
-// PlainLine is the exported alias of plainLine for sibling UI packages
-// (e.g. thread) that maintain their own render caches and need to do
-// the same column→byte plain-text mirror lookups for selection.
-type PlainLine = plainLine
+// PlainLine is the exported alias for sibling UI packages (thread).
+type PlainLine = entrylist.PlainLine
 
 // PlainLines is the exported form of plainLines.
-func PlainLines(s string) []PlainLine { return plainLines(s) }
+func PlainLines(s string) []PlainLine { return entrylist.PlainLines(s) }
 
 // DisplayWidthOfPlain is the exported form of displayWidthOfPlain.
-func DisplayWidthOfPlain(p PlainLine) int { return displayWidthOfPlain(p) }
+func DisplayWidthOfPlain(p PlainLine) int { return entrylist.DisplayWidth(p) }
 
 // SliceColumns is the exported form of sliceColumns.
-func SliceColumns(p PlainLine, from, to int) string { return sliceColumns(p, from, to) }
+func SliceColumns(p PlainLine, from, to int) string { return entrylist.SliceColumns(p, from, to) }
 
 // WithBackground makes each line self-sufficient about its background:
 // the line is prefixed with bg, and bg is re-applied after every reset

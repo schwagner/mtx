@@ -27,7 +27,7 @@ import (
 
 func handleComposeNormalMode(a *App, msg tea.KeyMsg) tea.Cmd {
 	if a.compose.Uploading() || a.threadCompose.Uploading() {
-		return a.uploadToastCmd("Upload in progress", 2*time.Second)
+		return toastWithClear(a, "Upload in progress", 2*time.Second)
 	}
 	target := a.activeComposer()
 	k := msg.Key()
@@ -71,9 +71,7 @@ func (a *App) leaveComposeNormal() {
 		a.cancelEdit()
 		return
 	}
-	a.SetMode(ModeNormal)
-	a.compose.Blur()
-	a.threadCompose.Blur()
+	a.exitInsert()
 }
 
 // vimKeyName is the key as vimedit reads it: the typed character, or

@@ -201,7 +201,11 @@ func run() error {
 	}
 
 	styles.LoadCustomThemes(os.DirFS(filepath.Join(xdgConfig(), "themes")))
+	// Before the first Apply: every Apply reads it, theme switches too.
+	styles.SetTransparentBackground(cfg.Appearance.TransparentBackground)
 	styles.Apply(cfg.Appearance.Theme, cfg.Theme)
+	// The date-token clock follows timestamp_format, like message stamps.
+	messages.SetDateTokenTimeLayout(cfg.Appearance.TimestampFormat)
 	emojiwidth.SetImageMode(false, cfg.Appearance.EmojiCells)
 
 	clipboardOK := true
@@ -241,7 +245,9 @@ func run() error {
 		app.SetComposeEditor(ed)
 	}
 	app.SetComposeVimMode(cfg.Compose.VimMode)
-	app.SetSettingsService(core.NewSettingsService(func(string, core.ThemeScope) {}, func(int) {}))
+	app.SetShowWorkspaceRail(cfg.Appearance.ShowWorkspaceRail)
+	app.SetShowJumpOverlay(cfg.EffectiveShowJumpOverlay())
+	app.SetSettingsService(core.NewSettingsService(func(string, string, core.ThemeScope) {}, func(int) {}))
 	avatars := setupAvatars(app, b, images.fetcher, images.proto)
 	b.Wire(app)
 

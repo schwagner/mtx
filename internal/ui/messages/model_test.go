@@ -15,12 +15,15 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/schwagner/mtx/internal/bubbles/entrylist"
 	"github.com/schwagner/mtx/internal/config"
 	emojiutil "github.com/schwagner/mtx/internal/emoji"
 	imgpkg "github.com/schwagner/mtx/internal/image"
 	"github.com/schwagner/mtx/internal/ui/imgrender"
+	"github.com/schwagner/mtx/internal/ui/messages/blockkit"
 	"github.com/schwagner/mtx/internal/ui/peerstatus"
 	"github.com/schwagner/mtx/internal/ui/styles"
+	"github.com/slack-go/slack"
 )
 
 func TestMessagePaneView(t *testing.T) {
@@ -43,6 +46,143 @@ func TestMessagePaneView(t *testing.T) {
 	}
 }
 
+// A forwarded message carries its shared content in a legacy
+// attachment's Text, not msg.Text -- that's what actually renders on
+// screen (renderMessagePlain's LegacyAttachments branch). MessageCopyText
+// must fall back to it instead of reporting the message as textless.
+func TestMessageCopyText_FallsBackToLegacyAttachmentText(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		LegacyAttachments: []blockkit.LegacyAttachment{
+			{Text: "shared: check this out"},
+		},
+	}
+	if got := MessageCopyText(msg); got != "shared: check this out" {
+		t.Errorf("MessageCopyText = %q, want the legacy attachment's text", got)
+	}
+}
+
+// A message with real text must never be overridden by an unrelated
+// attachment (e.g. a link unfurl alongside genuine typed text).
+func TestMessageCopyText_PrefersOwnTextOverAttachment(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		Text:     "check this out",
+		LegacyAttachments: []blockkit.LegacyAttachment{
+			{Text: "Example Site - a page about things"},
+		},
+	}
+	if got := MessageCopyText(msg); got != "check this out" {
+		t.Errorf("MessageCopyText = %q, want the message's own text", got)
+	}
+}
+
+// A forward sent with a comment has top-level text plus an attachment
+// whose from_url is a Slack permalink; both must be copied.
+func TestMessageCopyText_CommentPlusForwardIncludesSharedText(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		Text:     "fyi",
+		LegacyAttachments: []blockkit.LegacyAttachment{{
+			Text:    "the shared message",
+			FromURL: "https://acme.slack.com/archives/C123ABC/p1700000000123456",
+		}},
+	}
+	want := "fyi\n\nthe shared message"
+	if got := MessageCopyText(msg); got != want {
+		t.Errorf("MessageCopyText = %q, want %q", got, want)
+	}
+}
+
+// A rich_text message's links come from its own text, unchanged by
+// MessageLinks reading its body row through MessageTextSource.
+func TestMessageLinks_RichTextLinksUnchanged(t *testing.T) {
+	msg := MessageItem{
+		Text: "see the docs",
+		Blocks: []blockkit.Block{
+			blockkit.RichTextBlock{
+				Elements: []slack.RichTextElement{
+					&slack.RichTextSection{
+						Type: slack.RTESection,
+						Elements: []slack.RichTextSectionElement{
+							&slack.RichTextSectionLinkElement{Type: slack.RTSELink, URL: "https://example.com/a", Text: "see"},
+						},
+					},
+				},
+			},
+		},
+	}
+	links := MessageLinks(msg)
+	if len(links) != 1 || links[0].URL != "https://example.com/a" {
+		t.Errorf("MessageLinks = %+v, want the single rich_text link", links)
+	}
+}
+
+// A genuinely empty message (no text, no attachments) stays empty.
+func TestMessageCopyText_GenuinelyEmptyStaysEmpty(t *testing.T) {
+	msg := MessageItem{UserName: "alice"}
+	if got := MessageCopyText(msg); got != "" {
+		t.Errorf("MessageCopyText = %q, want empty", got)
+	}
+}
+
+// Slack's newer link-unfurl shape carries its content in the
+// attachment's Blocks (a rich_text block), with Text/Title empty --
+// the same reconstruction MessageTextSource already does for a
+// top-level rich_text block, just one level down.
+func TestMessageCopyText_FallsBackToLegacyAttachmentBlocks(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		LegacyAttachments: []blockkit.LegacyAttachment{{
+			Blocks: []blockkit.Block{
+				blockkit.RichTextBlock{
+					Elements: []slack.RichTextElement{
+						&slack.RichTextSection{
+							Type: slack.RTESection,
+							Elements: []slack.RichTextSectionElement{
+								&slack.RichTextSectionTextElement{Type: slack.RTSEText, Text: "unfurled content"},
+							},
+						},
+					},
+				},
+			},
+		}},
+	}
+	if got := MessageCopyText(msg); got != "unfurled content" {
+		t.Errorf("MessageCopyText = %q, want the reconstructed rich_text block", got)
+	}
+}
+
+// With neither Text nor a usable rich_text block, Title is the last
+// resort rather than reporting the message as textless.
+func TestMessageCopyText_FallsBackToLegacyAttachmentTitle(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		LegacyAttachments: []blockkit.LegacyAttachment{
+			{Title: "Example Site"},
+		},
+	}
+	if got := MessageCopyText(msg); got != "Example Site" {
+		t.Errorf("MessageCopyText = %q, want the attachment's Title", got)
+	}
+}
+
+// With multiple attachments, the first one carrying any extractable
+// text wins -- there's no field distinguishing "the forward" from an
+// unrelated unfurl to prefer instead.
+func TestMessageCopyText_MultipleAttachmentsFirstWins(t *testing.T) {
+	msg := MessageItem{
+		UserName: "alice",
+		LegacyAttachments: []blockkit.LegacyAttachment{
+			{Text: "first attachment"},
+			{Text: "second attachment"},
+		},
+	}
+	if got := MessageCopyText(msg); got != "first attachment" {
+		t.Errorf("MessageCopyText = %q, want the first attachment's text", got)
+	}
+}
+
 func TestMessagePaneViewUpdatesAuthorStatus(t *testing.T) {
 	m := New([]MessageItem{{
 		UserID: "U1", UserName: "alice", Text: "Hello", Timestamp: "10:30 AM",
@@ -56,6 +196,70 @@ func TestMessagePaneViewUpdatesAuthorStatus(t *testing.T) {
 	m.PatchUserStatus("U1", peerstatus.Status{Huddle: peerstatus.HuddleActive})
 	if got := ansi.Strip(m.View(20, 60)); !strings.Contains(got, "alice "+peerstatus.HuddleGlyph) {
 		t.Fatalf("message header does not replace the status with the huddle glyph:\n%s", got)
+	}
+}
+
+// channel_join must render as a muted notice, not a normal chat
+// bubble under the system bot's name, and the @mention in its text
+// must still resolve.
+func TestChannelJoinRendersAsSystemNotice(t *testing.T) {
+	m := New([]MessageItem{{
+		UserID:    "USLACKBOT",
+		UserName:  "Slackbot",
+		Text:      "<@U2> has joined the channel",
+		Timestamp: "10:30 AM",
+		Subtype:   "channel_join",
+	}}, "general")
+	m.SetUserNames(map[string]string{"U2": "alice"})
+
+	got := ansi.Strip(m.View(20, 60))
+	if strings.Contains(got, "Slackbot") {
+		t.Errorf("channel_join message shows the system bot's display name instead of a muted notice:\n%s", got)
+	}
+	if !strings.Contains(got, "alice") {
+		t.Errorf("channel_join message text should still resolve the @mention to a display name:\n%s", got)
+	}
+	if !strings.Contains(got, "has joined the channel") {
+		t.Errorf("channel_join message body missing from render:\n%s", got)
+	}
+}
+
+// The notice's mention/link handling re-applies TextPrimary after its
+// own color, which -- unstripped -- would un-mute everything past the
+// first @mention. Every channel_join/leave message starts with one.
+func TestChannelJoinNoticeStaysMutedThroughMention(t *testing.T) {
+	m := New(nil, "general")
+	m.SetUserNames(map[string]string{"U2": "alice"})
+	msg := MessageItem{
+		UserID:    "USLACKBOT",
+		UserName:  "Slackbot",
+		Text:      "<@U2> has joined the channel",
+		Timestamp: "10:30 AM",
+		Subtype:   "channel_join",
+	}
+
+	content := RenderMessage(msg, 60, &RenderContext{UserNames: m.userNames, ChannelNames: m.channelNames}, RenderOptions{}).Content
+	plain := ansi.Strip(content)
+	if want := DividerStyle(59).Render(strings.TrimSpace(plain)); content != want {
+		t.Errorf("notice is not uniformly muted-styled:\nraw:  %q\nwant: %q", content, want)
+	}
+}
+
+func TestCanOpenThread(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  MessageItem
+		want bool
+	}{
+		{"normal", MessageItem{TS: "1.0"}, true},
+		{"notice no replies", MessageItem{Subtype: "channel_join"}, false},
+		{"huddle no replies", MessageItem{Subtype: "huddle_thread"}, false},
+		{"huddle with replies", MessageItem{Subtype: "huddle_thread", ReplyCount: 1}, true},
+	}
+	for _, c := range cases {
+		if got := CanOpenThread(c.msg); got != c.want {
+			t.Errorf("%s: CanOpenThread = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
@@ -168,9 +372,9 @@ func TestScrollPreservedAcrossRenders(t *testing.T) {
 	m := New(msgs, "general")
 	// Render once so selection is snapped to bottom, then scroll up.
 	_ = m.View(20, 80)
-	startOffset := m.yOffset
+	startOffset := m.list.YOffset()
 	m.ScrollUp(10)
-	scrolled := m.yOffset
+	scrolled := m.list.YOffset()
 	if scrolled >= startOffset {
 		t.Fatalf("ScrollUp did not decrease yOffset: before=%d after=%d", startOffset, scrolled)
 	}
@@ -179,16 +383,16 @@ func TestScrollPreservedAcrossRenders(t *testing.T) {
 	// The cursor follows the scroll and clamps to the bottommost visible
 	// message, but the scroll position itself is preserved.
 	_ = m.View(20, 80)
-	if m.yOffset != scrolled {
-		t.Errorf("yOffset snapped back after render: want %d, got %d", scrolled, m.yOffset)
+	if m.list.YOffset() != scrolled {
+		t.Errorf("yOffset snapped back after render: want %d, got %d", scrolled, m.list.YOffset())
 	}
 
 	// Moving selection DOWN past the bottom edge of the (scrolled) viewport
 	// should re-snap the viewport down to keep the new selection visible.
 	m.MoveDown()
 	_ = m.View(20, 80)
-	if m.yOffset <= scrolled {
-		t.Errorf("expected yOffset to re-snap down after moving selection below the fold: scrolled=%d got=%d", scrolled, m.yOffset)
+	if m.list.YOffset() <= scrolled {
+		t.Errorf("expected yOffset to re-snap down after moving selection below the fold: scrolled=%d got=%d", scrolled, m.list.YOffset())
 	}
 }
 
@@ -253,7 +457,7 @@ func TestScrollAnchorPreservedAcrossWidening(t *testing.T) {
 	// Anchor on the last line of a mid-list entry, away from either end
 	// so the final maxOffset clamp doesn't mask the bug.
 	midIdx := 150
-	m.yOffset = m.entryOffsets[midIdx] + m.cache[midIdx].height - 1
+	m.list.SetYOffset(m.list.Offsets()[midIdx] + len(m.list.Entries()[midIdx].Lines) - 1)
 	before := m.View(20, 30)
 	beforeTop := topMarkedMessage(t, before)
 
@@ -275,9 +479,9 @@ func TestScrollAnchorBottomPreservedAcrossWidthResize(t *testing.T) {
 
 	// IsAtBottom reflects the selection cursor, not scroll position, so
 	// check yOffset directly.
-	if m.yOffset+m.lastViewHeight < m.totalLines {
+	if m.list.YOffset()+m.list.Height() < m.list.Total() {
 		t.Errorf("resize un-pinned a bottom-anchored viewport: yOffset=%d lastViewHeight=%d totalLines=%d",
-			m.yOffset, m.lastViewHeight, m.totalLines)
+			m.list.YOffset(), m.list.Height(), m.list.Total())
 	}
 }
 
@@ -285,9 +489,10 @@ func TestScrollAnchorBottomPreservedAcrossWidthResize(t *testing.T) {
 // (as computed by the most recent View()) has at least one line inside the
 // visible viewport window.
 func selectionVisible(m *Model) bool {
-	top := m.yOffset
-	bottom := m.yOffset + m.lastViewHeight
-	return m.selectedStartLine < bottom && m.selectedEndLine > top
+	top := m.list.YOffset()
+	bottom := m.list.YOffset() + m.list.Height()
+	start, end := m.list.CursorSpan()
+	return start < bottom && end > top
 }
 
 // TestCursorFollowsScrollUp asserts that scrolling the viewport up far enough
@@ -311,9 +516,9 @@ func TestCursorFollowsScrollUp(t *testing.T) {
 	if m.SelectedIndex() >= startSel {
 		t.Errorf("cursor did not follow scroll up: before=%d after=%d", startSel, m.SelectedIndex())
 	}
-	if !selectionVisible(&m) {
+	if !selectionVisible(m) {
 		t.Errorf("selection not visible after scroll up: sel=[%d,%d) window=[%d,%d)",
-			m.selectedStartLine, m.selectedEndLine, m.yOffset, m.yOffset+m.lastViewHeight)
+			cursorStart(m), cursorEnd(m), m.list.YOffset(), m.list.YOffset()+m.list.Height())
 	}
 }
 
@@ -339,9 +544,9 @@ func TestCursorFollowsScrollDown(t *testing.T) {
 	if m.SelectedIndex() <= startSel {
 		t.Errorf("cursor did not follow scroll down: before=%d after=%d", startSel, m.SelectedIndex())
 	}
-	if !selectionVisible(&m) {
+	if !selectionVisible(m) {
 		t.Errorf("selection not visible after scroll down: sel=[%d,%d) window=[%d,%d)",
-			m.selectedStartLine, m.selectedEndLine, m.yOffset, m.yOffset+m.lastViewHeight)
+			cursorStart(m), cursorEnd(m), m.list.YOffset(), m.list.YOffset()+m.list.Height())
 	}
 }
 
@@ -365,7 +570,7 @@ func TestCursorUnchangedWhenScrollKeepsSelectionVisible(t *testing.T) {
 		t.Errorf("cursor moved on a scroll that kept selection visible: before=%d after=%d",
 			startSel, m.SelectedIndex())
 	}
-	if !selectionVisible(&m) {
+	if !selectionVisible(m) {
 		t.Errorf("selection unexpectedly off-screen after 1-line scroll")
 	}
 }
@@ -376,7 +581,7 @@ func TestUpdateMessageInPlace_Found(t *testing.T) {
 		{TS: "2.0", UserName: "bob", Text: "hello"},
 	}
 	m := New(msgs, "general")
-	got := m.UpdateMessageInPlace("2.0", "hello edited")
+	got := m.UpdateMessageInPlace(MessageItem{TS: "2.0", Text: "hello edited", IsEdited: true})
 	if !got {
 		t.Fatalf("expected UpdateMessageInPlace to return true for existing TS")
 	}
@@ -394,7 +599,7 @@ func TestUpdateMessageInPlace_Found(t *testing.T) {
 
 func TestUpdateMessageInPlace_NotFound(t *testing.T) {
 	m := New([]MessageItem{{TS: "1.0", Text: "a"}}, "general")
-	got := m.UpdateMessageInPlace("does-not-exist", "x")
+	got := m.UpdateMessageInPlace(MessageItem{TS: "does-not-exist", Text: "x"})
 	if got {
 		t.Error("expected false when TS missing")
 	}
@@ -480,7 +685,7 @@ func makeTestPNG(w, h int) []byte {
 // guarantee of the inline-image pipeline: the user's scroll position
 // must not jump when an image transitions from the loading placeholder
 // to the rendered bytes. The placeholder block reserves exactly the
-// same number of rows as the eventual image, so the cached viewEntry
+// same number of rows as the eventual image, so the cached entry
 // height for the message must be identical across the two renders.
 //
 // The test injects the image bytes directly into the on-disk cache (no
@@ -534,9 +739,9 @@ func TestImageReady_DoesNotChangeMessageHeight(t *testing.T) {
 	_ = m.View(height, width)
 
 	heightBefore := -1
-	for _, e := range m.cache {
-		if e.msgIdx == 0 {
-			heightBefore = e.height
+	for _, e := range m.list.Entries() {
+		if e.Ref == 0 {
+			heightBefore = len(e.Lines)
 			break
 		}
 	}
@@ -562,9 +767,9 @@ func TestImageReady_DoesNotChangeMessageHeight(t *testing.T) {
 	_ = m.View(height, width)
 
 	heightAfter := -1
-	for _, e := range m.cache {
-		if e.msgIdx == 0 {
-			heightAfter = e.height
+	for _, e := range m.list.Entries() {
+		if e.Ref == 0 {
+			heightAfter = len(e.Lines)
 			break
 		}
 	}
@@ -646,7 +851,7 @@ func setupImageMessageModel(t *testing.T, protocol imgpkg.Protocol) *Model {
 		ctx.KittyRender = imgpkg.NewKittyRenderer(imgpkg.NewRegistry())
 	}
 	m.SetImageContext(ctx)
-	return &m
+	return m
 }
 
 // TestView_SixelFullVisibility_PublishesPlacement asserts that a fully
@@ -675,6 +880,9 @@ func TestView_SixelFullVisibility_PublishesPlacement(t *testing.T) {
 	}
 	if p.Key == "" {
 		t.Error("placement has no identity key; the painter cannot detect changes")
+	}
+	if p.MarginSGR != "" {
+		t.Errorf("inline image MarginSGR = %q, want empty: its margin cells are not blank gutter", p.MarginSGR)
 	}
 }
 
@@ -722,9 +930,9 @@ func TestView_SixelPartialVisibility_UsesFallback(t *testing.T) {
 	// the image in the middle.
 	_ = m.View(60, 80)
 	var entryHeight int
-	for _, e := range m.cache {
-		if e.msgIdx == 0 {
-			entryHeight = e.height
+	for _, e := range m.list.Entries() {
+		if e.Ref == 0 {
+			entryHeight = len(e.Lines)
 			break
 		}
 	}
@@ -738,6 +946,42 @@ func TestView_SixelPartialVisibility_UsesFallback(t *testing.T) {
 	}
 	if n := len(m.SixelPlacements()); n != 0 {
 		t.Errorf("SixelPlacements() = %d under partial visibility, want 0 (halfblock fallback covers it)", n)
+	}
+}
+
+// A spliced fallback row replaces a fully composed pane row, so it
+// must keep that row's left border and background fill: a bare
+// halfblock row shifts the image one column left under the border and
+// leaves the row short.
+func TestView_SixelPartialVisibility_FallbackKeepsBorderAndWidth(t *testing.T) {
+	m := setupImageMessageModel(t, imgpkg.ProtoSixel)
+	_ = m.View(60, 80)
+	var entryHeight int
+	for _, e := range m.list.Entries() {
+		if e.Ref == 0 {
+			entryHeight = len(e.Lines)
+			break
+		}
+	}
+	if entryHeight == 0 {
+		t.Fatal("could not measure entry height")
+	}
+	clipped := m.View(entryHeight/2+m.chromeHeight, 80)
+
+	for _, line := range strings.Split(clipped, "\n") {
+		plain := ansi.Strip(line)
+		if !strings.ContainsAny(plain, "▀▄") {
+			continue // not a fallback row
+		}
+		if !strings.HasPrefix(plain, "▌") {
+			t.Errorf("fallback row lost its left border: %q", plain[:min(12, len(plain))])
+		}
+		// The halfblock glyphs must sit right of the border column, and
+		// the row must fill the pane width so no stale pixels show
+		// right of the image.
+		if w := ansi.StringWidth(line); w != 80 {
+			t.Errorf("fallback row width = %d, want 80 (full pane width)", w)
+		}
 	}
 }
 
@@ -777,22 +1021,22 @@ func TestHitTest_OnImageRegion(t *testing.T) {
 	// Drive a render to populate m.lastHits.
 	_ = m.View(60, 80)
 
-	if len(m.lastHits) == 0 {
+	if len(frameHits(m.list, entrylist.HitImage)) == 0 {
 		t.Fatal("expected at least one hit rect after View() with a cached image attachment")
 	}
 
-	h := m.lastHits[0]
+	h := frameHits(m.list, entrylist.HitImage)[0]
 
 	// Sanity: the rect must be non-empty in both dimensions.
-	if h.rowEnd <= h.rowStart || h.colEnd <= h.colStart {
-		t.Fatalf("hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.rowStart, h.rowEnd, h.colStart, h.colEnd)
+	if h.RowEnd <= h.RowStart || h.ColEnd <= h.ColStart {
+		t.Fatalf("hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.RowStart, h.RowEnd, h.ColStart, h.ColEnd)
 	}
 
 	// Hit-test the center of the image footprint. We expect the
 	// fixture's fileID and (msgIdx=0, attIdx=0) since the test
 	// model has exactly one message with exactly one attachment.
-	rowMid := (h.rowStart + h.rowEnd) / 2
-	colMid := (h.colStart + h.colEnd) / 2
+	rowMid := (h.RowStart + h.RowEnd) / 2
+	colMid := (h.ColStart + h.ColEnd) / 2
 	msgIdx, attIdx, fileID, ok := m.HitTest(rowMid, colMid)
 	if !ok {
 		t.Fatalf("HitTest(%d,%d) returned ok=false for a coordinate inside the recorded hit rect", rowMid, colMid)
@@ -819,8 +1063,8 @@ func TestHitTest_OnImageRegion(t *testing.T) {
 	}
 
 	// A coordinate just past the right edge must not register.
-	if _, _, _, ok := m.HitTest(rowMid, h.colEnd); ok {
-		t.Errorf("HitTest at colEnd=%d (exclusive boundary) should not hit", h.colEnd)
+	if _, _, _, ok := m.HitTest(rowMid, h.ColEnd); ok {
+		t.Errorf("HitTest at colEnd=%d (exclusive boundary) should not hit", h.ColEnd)
 	}
 }
 
@@ -863,18 +1107,18 @@ func TestModel_HandleImageReady_PerEntryInvalidation(t *testing.T) {
 
 	// Snapshot the sibling entries (indices for the first and third
 	// messages) so we can compare them after the invalidation.
-	firstIdx, ok := m.messageIDToEntryIdx["1700000001.000000"]
-	if !ok {
+	firstIdx := m.entryIdx("1700000001.000000")
+	if firstIdx < 0 {
 		t.Fatal("could not find first message entry index")
 	}
-	thirdIdx, ok := m.messageIDToEntryIdx["1700000003.000000"]
-	if !ok {
+	thirdIdx := m.entryIdx("1700000003.000000")
+	if thirdIdx < 0 {
 		t.Fatal("could not find third message entry index")
 	}
-	firstBefore := append([]string(nil), m.cache[firstIdx].linesNormal...)
-	thirdBefore := append([]string(nil), m.cache[thirdIdx].linesNormal...)
-	firstHeightBefore := m.cache[firstIdx].height
-	thirdHeightBefore := m.cache[thirdIdx].height
+	firstBefore := append([]string(nil), m.list.Entries()[firstIdx].Lines...)
+	thirdBefore := append([]string(nil), m.list.Entries()[thirdIdx].Lines...)
+	firstHeightBefore := len(m.list.Entries()[firstIdx].Lines)
+	thirdHeightBefore := len(m.list.Entries()[thirdIdx].Lines)
 
 	// Simulate an image arriving for the SECOND message only. The
 	// non-empty key is what the prefetcher dispatches in production
@@ -890,26 +1134,26 @@ func TestModel_HandleImageReady_PerEntryInvalidation(t *testing.T) {
 	// Sibling entries must be present and identical after the render.
 	_ = m.View(20, 60)
 
-	firstIdxAfter, ok := m.messageIDToEntryIdx["1700000001.000000"]
-	if !ok {
+	firstIdxAfter := m.entryIdx("1700000001.000000")
+	if firstIdxAfter < 0 {
 		t.Fatal("first message entry missing from index after HandleImageReady")
 	}
-	thirdIdxAfter, ok := m.messageIDToEntryIdx["1700000003.000000"]
-	if !ok {
+	thirdIdxAfter := m.entryIdx("1700000003.000000")
+	if thirdIdxAfter < 0 {
 		t.Fatal("third message entry missing from index after HandleImageReady")
 	}
 
-	if got := m.cache[firstIdxAfter].height; got != firstHeightBefore {
+	if got := len(m.list.Entries()[firstIdxAfter].Lines); got != firstHeightBefore {
 		t.Errorf("sibling (first) entry height changed: before=%d after=%d", firstHeightBefore, got)
 	}
-	if got := m.cache[thirdIdxAfter].height; got != thirdHeightBefore {
+	if got := len(m.list.Entries()[thirdIdxAfter].Lines); got != thirdHeightBefore {
 		t.Errorf("sibling (third) entry height changed: before=%d after=%d", thirdHeightBefore, got)
 	}
 
-	if !equalLines(firstBefore, m.cache[firstIdxAfter].linesNormal) {
+	if !equalLines(firstBefore, m.list.Entries()[firstIdxAfter].Lines) {
 		t.Errorf("sibling (first) entry linesNormal changed across HandleImageReady -- sibling was rebuilt unnecessarily")
 	}
-	if !equalLines(thirdBefore, m.cache[thirdIdxAfter].linesNormal) {
+	if !equalLines(thirdBefore, m.list.Entries()[thirdIdxAfter].Lines) {
 		t.Errorf("sibling (third) entry linesNormal changed across HandleImageReady -- sibling was rebuilt unnecessarily")
 	}
 }
@@ -941,10 +1185,10 @@ func TestModel_HandleAvatarReady_PerUserStaleInvalidation(t *testing.T) {
 		t.Fatal("expected cache populated after View()")
 	}
 
-	aliceIdx := m.messageIDToEntryIdx["1700000001.000000"]
-	carolIdx := m.messageIDToEntryIdx["1700000003.000000"]
-	aliceBefore := append([]string(nil), m.cache[aliceIdx].linesNormal...)
-	carolBefore := append([]string(nil), m.cache[carolIdx].linesNormal...)
+	aliceIdx := m.entryIdx("1700000001.000000")
+	carolIdx := m.entryIdx("1700000003.000000")
+	aliceBefore := append([]string(nil), m.list.Entries()[aliceIdx].Lines...)
+	carolBefore := append([]string(nil), m.list.Entries()[carolIdx].Lines...)
 
 	m.HandleAvatarReady("U2")
 
@@ -967,10 +1211,10 @@ func TestModel_HandleAvatarReady_PerUserStaleInvalidation(t *testing.T) {
 	// Drive the partial rebuild and confirm siblings are byte-identical.
 	_ = m.View(20, 60)
 
-	if !equalLines(aliceBefore, m.cache[m.messageIDToEntryIdx["1700000001.000000"]].linesNormal) {
+	if !equalLines(aliceBefore, m.list.Entries()[m.entryIdx("1700000001.000000")].Lines) {
 		t.Error("alice's cached lines changed across HandleAvatarReady -- sibling rebuilt unnecessarily")
 	}
-	if !equalLines(carolBefore, m.cache[m.messageIDToEntryIdx["1700000003.000000"]].linesNormal) {
+	if !equalLines(carolBefore, m.list.Entries()[m.entryIdx("1700000003.000000")].Lines) {
 		t.Error("carol's cached lines changed across HandleAvatarReady -- sibling rebuilt unnecessarily")
 	}
 }
@@ -986,13 +1230,13 @@ func TestModel_HandleAvatarReady_UnknownUserIDNoOp(t *testing.T) {
 	m := New(msgs, "C")
 	_ = m.View(20, 60)
 
-	beforeVersion := m.version
+	beforeVersion := m.Version()
 	m.HandleAvatarReady("U_NOT_IN_CHANNEL")
 
 	if len(m.staleEntries) != 0 {
 		t.Errorf("staleEntries should remain empty; got %d", len(m.staleEntries))
 	}
-	if m.version != beforeVersion {
+	if m.Version() != beforeVersion {
 		t.Error("AvatarReady for non-present user should not dirty the version")
 	}
 }
@@ -1003,10 +1247,29 @@ func TestModel_HandleAvatarReady_UnknownUserIDNoOp(t *testing.T) {
 func TestModel_HandleAvatarReady_EmptyUserIDNoOp(t *testing.T) {
 	m := New([]MessageItem{{TS: "1", UserID: "U1", UserName: "a", Text: "hi"}}, "C")
 	_ = m.View(20, 60)
-	beforeVersion := m.version
+	beforeVersion := m.Version()
 	m.HandleAvatarReady("")
-	if m.version != beforeVersion {
+	if m.Version() != beforeVersion {
 		t.Error("HandleAvatarReady(\"\") should not dirty the version")
+	}
+}
+
+// A huddle with replies is drawn as its starter's message, so the starter's
+// avatar arriving must repaint it even though the stored author is Slackbot.
+func TestModel_HandleAvatarReady_MarksHuddleStarterEntry(t *testing.T) {
+	msgs := []MessageItem{
+		{TS: "1700000001.000000", UserID: "USLACKBOT", UserName: "Slackbot", Subtype: "huddle_thread", ReplyCount: 1,
+			HuddleRoom: &HuddleRoom{CreatedBy: "UFAKE0002"}, Timestamp: "10:30 AM"},
+		{TS: "1700000002.000000", UserID: "UFAKE0003", UserName: "carol", Text: "other", Timestamp: "10:31 AM"},
+	}
+	m := New(msgs, "C")
+	_ = m.View(20, 60)
+	m.HandleAvatarReady("UFAKE0002")
+	if _, ok := m.staleEntries["1700000001.000000"]; !ok {
+		t.Error("huddle starter's avatar must mark the huddle entry stale")
+	}
+	if _, ok := m.staleEntries["1700000002.000000"]; ok {
+		t.Error("an unrelated entry must not be marked stale")
 	}
 }
 
@@ -1102,14 +1365,14 @@ func TestUpsertSelfSent_ReplaceTriggersResnap(t *testing.T) {
 
 	// Render once to establish snap state.
 	_ = m.View(20, 80)
-	if !m.hasSnapped {
+	if !m.list.HasSnapped() {
 		t.Fatal("setup: expected hasSnapped=true after first View")
 	}
 
 	// Now upsert with the optimistic, taller body. The snap anchor
 	// should be invalidated so the next View re-pins to the bottom.
 	m.UpsertSelfSent(MessageItem{TS: "1.0", UserName: "grant", Text: "Hello\nWorld\nMore\nLines", Timestamp: "12:21 PM"})
-	if m.hasSnapped {
+	if m.list.HasSnapped() {
 		t.Errorf("UpsertSelfSent replace should clear hasSnapped; got hasSnapped=true")
 	}
 }
@@ -1139,7 +1402,7 @@ func fmtRGBBg(r, g, b uint8) string {
 // TestSelectedRowContainsTintBackground asserts that the rendered output
 // for the selected message includes the SelectionTintColor as an ANSI
 // background, while a non-selected row does not. Guards against
-// regressions in cacheStyles' borderSelect construction.
+// regressions in WrapStyles' selected-border construction.
 func TestSelectedRowContainsTintBackground(t *testing.T) {
 	styles.Apply("dark", config.Theme{})
 	t.Cleanup(func() { styles.Apply("dark", config.Theme{}) })
@@ -1279,8 +1542,14 @@ func TestPatchUserName_AppliesWhenSharedMapAlreadyHasName(t *testing.T) {
 	if m.messages[0].UserName != "bob" {
 		t.Errorf("msg[0].UserName = %q, want bob", m.messages[0].UserName)
 	}
-	if m.cache != nil {
-		t.Error("PatchUserName should invalidate the cache so the <@U1> mention re-resolves")
+	if m.cache == nil {
+		t.Fatal("PatchUserName dropped the whole cache; only rows that show U1 should rebuild")
+	}
+	if _, ok := m.staleEntries["1.0"]; !ok {
+		t.Error("author row was not marked stale")
+	}
+	if _, ok := m.staleEntries["2.0"]; !ok {
+		t.Error("mention row was not marked stale")
 	}
 	if m.Version() == verBefore {
 		t.Error("Version should bump after PatchUserName")
@@ -1311,8 +1580,11 @@ func TestPatchUserName_InvalidatesCacheEvenWithNoMatchingMessages(t *testing.T) 
 		t.Fatal("expected cache populated after View(); harness assumption failed")
 	}
 	m.PatchUserName("U99", "carol")
-	if m.cache != nil {
-		t.Error("PatchUserName should have invalidated m.cache so the mention re-resolves")
+	if m.cache == nil {
+		t.Fatal("PatchUserName dropped the whole cache; only the mentioning row should rebuild")
+	}
+	if _, ok := m.staleEntries["1.0"]; !ok {
+		t.Error("the <@U99> mention was not marked stale")
 	}
 }
 
@@ -1322,7 +1594,7 @@ func TestPatchUserName_InvalidatesCacheEvenWithNoMatchingMessages(t *testing.T) 
 // click lands inside the pill, and ok=false elsewhere.
 //
 // Reaction pills are rendered on a line below the message body (see
-// renderMessagePlain). The exact column extents depend on
+// RenderMessage). The exact column extents depend on
 // emojiutil.Width() for the emoji glyph, so we don't assert specific
 // coordinates — we just confirm the rect is non-empty and the center
 // of the rect maps back to the expected emoji name.
@@ -1345,17 +1617,17 @@ func TestHitTestReaction_OnPill(t *testing.T) {
 	// Drive a render to populate hit rects.
 	_ = m.View(30, 60)
 
-	if len(m.lastReactionHits) != 2 {
-		t.Fatalf("expected 2 reaction hit rects, got %d", len(m.lastReactionHits))
+	if len(frameHits(m.list, entrylist.HitReaction)) != 2 {
+		t.Fatalf("expected 2 reaction hit rects, got %d", len(frameHits(m.list, entrylist.HitReaction)))
 	}
 
 	// First pill is :thumbsup:.
-	h := m.lastReactionHits[0]
-	if h.rowEnd <= h.rowStart || h.colEnd <= h.colStart {
-		t.Fatalf("reaction hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.rowStart, h.rowEnd, h.colStart, h.colEnd)
+	h := frameHits(m.list, entrylist.HitReaction)[0]
+	if h.RowEnd <= h.RowStart || h.ColEnd <= h.ColStart {
+		t.Fatalf("reaction hit rect is degenerate: rows=[%d,%d) cols=[%d,%d)", h.RowStart, h.RowEnd, h.ColStart, h.ColEnd)
 	}
-	rowMid := (h.rowStart + h.rowEnd) / 2
-	colMid := (h.colStart + h.colEnd) / 2
+	rowMid := (h.RowStart + h.RowEnd) / 2
+	colMid := (h.ColStart + h.ColEnd) / 2
 	msgIdx, emoji, ok := m.HitTestReaction(rowMid, colMid)
 	if !ok {
 		t.Fatalf("HitTestReaction(%d,%d) returned ok=false for a coordinate inside the recorded rect", rowMid, colMid)
@@ -1368,9 +1640,9 @@ func TestHitTestReaction_OnPill(t *testing.T) {
 	}
 
 	// Second pill is :tada:.
-	h2 := m.lastReactionHits[1]
-	row2 := (h2.rowStart + h2.rowEnd) / 2
-	col2 := (h2.colStart + h2.colEnd) / 2
+	h2 := frameHits(m.list, entrylist.HitReaction)[1]
+	row2 := (h2.RowStart + h2.RowEnd) / 2
+	col2 := (h2.ColStart + h2.ColEnd) / 2
 	_, emoji2, ok := m.HitTestReaction(row2, col2)
 	if !ok {
 		t.Fatalf("HitTestReaction did not register inside second pill")
@@ -1394,8 +1666,8 @@ func TestHitTestReaction_NoHitsWithoutReactions(t *testing.T) {
 	}
 	m := New(msgs, "general")
 	_ = m.View(20, 60)
-	if len(m.lastReactionHits) != 0 {
-		t.Errorf("expected 0 reaction hits, got %d", len(m.lastReactionHits))
+	if len(frameHits(m.list, entrylist.HitReaction)) != 0 {
+		t.Errorf("expected 0 reaction hits, got %d", len(frameHits(m.list, entrylist.HitReaction)))
 	}
 	if _, _, ok := m.HitTestReaction(0, 0); ok {
 		t.Error("HitTestReaction with no reactions should always return ok=false")
@@ -1471,7 +1743,7 @@ func TestModel_RenderMessageWithImageEmoji_WarmCache(t *testing.T) {
 }
 
 // TestModel_RenderMessageWithImageEmoji_FlushesThreaded guards against a
-// regression where renderMessagePlain dropped the named-return `flushes`
+// regression where RenderMessage dropped the named-return `flushes`
 // slice (carrying body-text + reaction-pill emoji kitty upload callbacks)
 // in favor of returning only `allFlushes` (carrying blockkit/attachment
 // callbacks). When that happens kitty placeholder runes appear in the
@@ -1479,7 +1751,7 @@ func TestModel_RenderMessageWithImageEmoji_WarmCache(t *testing.T) {
 // blank cells in the terminal.
 //
 // Asserts: after a View() with image mode + a reaction emoji, at least one
-// cached viewEntry must carry a non-empty flushes slice.
+// cached entry's payload must carry a non-empty flushes slice.
 func TestModel_RenderMessageWithImageEmoji_FlushesThreaded(t *testing.T) {
 	emojiutil.SetImageMode(true, 2)
 	t.Cleanup(func() { emojiutil.SetImageMode(false, 2) })
@@ -1488,8 +1760,8 @@ func TestModel_RenderMessageWithImageEmoji_FlushesThreaded(t *testing.T) {
 
 	// Sentinel OnFlush makes the produced flush callback observable.
 	// The fake fetcher's prerender memo carries the same callback that
-	// Place returns to the caller; if renderMessagePlain drops the
-	// named-return `flushes` slice, len(e.flushes) will be 0 across the
+	// Place returns to the caller; if RenderMessage drops the
+	// named-return `flushes` slice, len(e.Flushes) will be 0 across the
 	// cache and the assertion below will fire.
 	flushCalled := false
 	ff := newFakePlaceFetcher()
@@ -1523,16 +1795,16 @@ func TestModel_RenderMessageWithImageEmoji_FlushesThreaded(t *testing.T) {
 
 	var totalFlushes int
 	for _, e := range m.cache {
-		totalFlushes += len(e.flushes)
+		totalFlushes += len(e.Flushes)
 	}
 	if totalFlushes == 0 {
-		t.Errorf("expected at least one flush callback in cached entries, got 0 — emoji upload not threaded through renderMessagePlain return")
+		t.Errorf("expected at least one flush callback in cached entries, got 0 — emoji upload not threaded through RenderMessage return")
 	}
 
 	// Invoking the gathered flushes should reach the sentinel OnFlush.
 	// (Defends against a future "we accumulate but never invoke" regression.)
 	for _, e := range m.cache {
-		for _, f := range e.flushes {
+		for _, f := range e.Flushes {
 			_ = f(io.Discard)
 		}
 	}
@@ -1542,8 +1814,6 @@ func TestModel_RenderMessageWithImageEmoji_FlushesThreaded(t *testing.T) {
 }
 
 func TestUpdateReactionMaintainsUserIDs(t *testing.T) {
-	// messages.New(msgs, channelName) returns a value Model; m is addressable
-	// so the pointer-receiver methods below work.
 	m := New([]MessageItem{{TS: "100.0", Text: "hi"}}, "general")
 
 	// Add a reaction by user U1 -> creates the group with U1.
@@ -1694,7 +1964,7 @@ func TestSetSearchTerms_ClonesInput(t *testing.T) {
 func TestSetSearchTerms_RedundantCallKeepsCache(t *testing.T) {
 	m := New(nil, "general")
 	m.SetSearchTerms([]string{"deploy"})
-	m.cache = []viewEntry{{}} // sentinel: a populated render cache
+	m.cache = []EntryPayload{{}} // sentinel: a populated render cache
 	m.SetSearchTerms([]string{"deploy"})
 	if m.cache == nil {
 		t.Fatal("redundant SetSearchTerms invalidated the render cache")
@@ -1708,8 +1978,8 @@ func TestSetSearchTerms_RedundantCallKeepsCache(t *testing.T) {
 // "128/80x64", so a slot swap between them was treated as unchanged and
 // never repainted.
 func TestSixelIdentity_DifferentStableKeysNeverCollide(t *testing.T) {
-	a := sixelEntry{key: "FRED-720", bytes: []byte("same-size-a"), width: 10, height: 5}
-	b := sixelEntry{key: "FBLUE-720", bytes: []byte("same-size-b"), width: 10, height: 5}
+	a := SixelImage{key: "FRED-720", bytes: []byte("same-size-a"), width: 10, height: 5}
+	b := SixelImage{key: "FBLUE-720", bytes: []byte("same-size-b"), width: 10, height: 5}
 	if len(a.bytes) != len(b.bytes) {
 		t.Fatal("precondition: payload lengths must match")
 	}
@@ -1722,8 +1992,8 @@ func TestSixelIdentity_DifferentStableKeysNeverCollide(t *testing.T) {
 // when no stable key exists, equal-length different payloads still get
 // different identities (payload hashed once at construction time).
 func TestSixelIdentity_EmptyKeysHashPayload(t *testing.T) {
-	a := sixelEntry{bytes: []byte("same-size-a"), width: 10, height: 5}
-	b := sixelEntry{bytes: []byte("same-size-b"), width: 10, height: 5}
+	a := SixelImage{bytes: []byte("same-size-a"), width: 10, height: 5}
+	b := SixelImage{bytes: []byte("same-size-b"), width: 10, height: 5}
 	if len(a.bytes) != len(b.bytes) {
 		t.Fatal("precondition: payload lengths must match")
 	}
@@ -1735,8 +2005,8 @@ func TestSixelIdentity_EmptyKeysHashPayload(t *testing.T) {
 // TestSixelIdentity_GeometryParticipates asserts that a key collision is
 // still broken by a footprint difference.
 func TestSixelIdentity_GeometryParticipates(t *testing.T) {
-	a := sixelEntry{key: "F1-720", bytes: []byte("payload"), width: 10, height: 5}
-	b := sixelEntry{key: "F1-720", bytes: []byte("payload"), width: 11, height: 5}
+	a := SixelImage{key: "F1-720", bytes: []byte("payload"), width: 10, height: 5}
+	b := SixelImage{key: "F1-720", bytes: []byte("payload"), width: 11, height: 5}
 	if imgpkg.PlacementKey(a.key, a.bytes, a.width, a.height) == imgpkg.PlacementKey(b.key, b.bytes, b.width, b.height) {
 		t.Fatalf("different target geometry collided: %q", imgpkg.PlacementKey(a.key, a.bytes, a.width, a.height))
 	}
@@ -1798,5 +2068,81 @@ func TestView_SixelIntersectingLoadingRowUsesFallbackAndPublishesNoPlacement(t *
 	}
 	if !strings.Contains(out, "Loading older messages") {
 		t.Errorf("loading indicator missing from output")
+	}
+}
+
+// entryIdx is the list index of the entry for ts (-1 when absent), for
+// tests that used to read messageIDToEntryIdx directly.
+func (m *Model) entryIdx(ts string) int {
+	i, ok := m.list.IndexOf(ts)
+	if !ok {
+		return -1
+	}
+	return i
+}
+
+// frameHits is the last frame's hits of kind, for tests that used to read
+// lastHits / lastReactionHits.
+func frameHits(l *entrylist.Model, kind entrylist.HitKind) []entrylist.FrameHit {
+	var out []entrylist.FrameHit
+	for _, h := range l.Hits() {
+		if h.Kind == kind {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// reactionHitsOf is an entry's reaction hits.
+func reactionHitsOf(e entrylist.Entry) []entrylist.Hit {
+	var out []entrylist.Hit
+	for _, h := range e.Hits {
+		if h.Kind == entrylist.HitReaction {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func cursorStart(m *Model) int { s, _ := m.list.CursorSpan(); return s }
+func cursorEnd(m *Model) int   { _, e := m.list.CursorSpan(); return e }
+
+// composeFallbackRow is unit-tested directly because the View-level
+// width assertion cannot see a missing tail fill: clipping a message
+// makes its content overflow, so scrollbar.Overlay pads short rows
+// before View returns. The direct test checks the composed row before
+// any scrollbar runs, and that the tail keeps the placeholder's own
+// background - the selection tint, not the unselected spacer.
+func TestComposeFallbackRow(t *testing.T) {
+	// 20-cell placeholder: border, one gutter cell, then 18 fill cells.
+	// The fill carries a tinted background to stand in for a selected
+	// row's tail, distinct from everything in the prefix.
+	const tint = "\x1b[48;2;90;90;120m"
+	plain := "\x1b[38;2;46;52;64;48;2;46;52;64m"
+	ph := plain + "▌ " + tint + strings.Repeat(" ", 18) + "\x1b[m"
+	fb := strings.Repeat("▀", 10)
+
+	row := composeFallbackRow(ph, fb, 2)
+
+	if w := ansi.StringWidth(row); w != 20 {
+		t.Errorf("composed row width = %d, want 20 (full placeholder width)", w)
+	}
+	plainRow := ansi.Strip(row)
+	if want := "▌ " + fb + strings.Repeat(" ", 8); plainRow != want {
+		t.Errorf("composed row = %q, want %q", plainRow, want)
+	}
+	// The tail right of the image must carry the placeholder's tint,
+	// not a plain-background fill: a selected row keeps its selection
+	// background past the clipped image.
+	tail := row[strings.LastIndex(row, fb)+len(fb):]
+	if !strings.Contains(tail, tint) {
+		t.Errorf("tail after the fallback lost the placeholder's background: %q", tail)
+	}
+
+	// A fallback wider than the remaining row simply extends it; no
+	// negative-width tail, no panic.
+	wide := composeFallbackRow(ph, strings.Repeat("▀", 30), 2)
+	if w := ansi.StringWidth(wide); w != 32 {
+		t.Errorf("wide fallback row width = %d, want 32", w)
 	}
 }

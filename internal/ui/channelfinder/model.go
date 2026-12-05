@@ -1,19 +1,27 @@
 package channelfinder
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/muesli/reflow/truncate"
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
 	"github.com/schwagner/mtx/internal/core"
+	imgpkg "github.com/schwagner/mtx/internal/image"
 	"github.com/schwagner/mtx/internal/text"
 	"github.com/schwagner/mtx/internal/ui/messages"
 	"github.com/schwagner/mtx/internal/ui/overlay"
 	"github.com/schwagner/mtx/internal/ui/peerstatus"
 	"github.com/schwagner/mtx/internal/ui/styles"
 )
+
+// deactivatedTag follows the name of a DM with a deactivated user.
+const deactivatedTag = "deactivated"
 
 // nonJoinedColor is a hard-coded dim grey used for channels the user is not a
 // member of, so the dim treatment is unmistakable across all themes and does
@@ -26,11 +34,16 @@ var nonJoinedColor = lipgloss.Color("#5a5a5a")
 // threads-list view instead of switching channels.
 const ThreadsViewID = "__slk_view_threads"
 
+// DraftsViewID is the sentinel ID used for the synthetic "Drafts" entry.
+// Callers detect this in a ChannelResult (Type=="drafts") to activate the
+// drafts list instead of switching channels.
+const DraftsViewID = "__slk_view_drafts"
+
 // ChannelResult is returned when the user selects a channel.
 type ChannelResult struct {
 	ID     string
 	Name   string
-	Type   string // channel, dm, group_dm, private, threads
+	Type   string // channel, dm, group_dm, private, threads, drafts
 	Joined bool   // false => caller should join the channel before opening it
 }
 
@@ -47,7 +60,72 @@ type Model struct {
 	// channel ID (see SetStatus). Pruned to the current item set on
 	// every SetItems.
 	statuses map[string]peerstatus.Status
+
+	// emojiCtx draws a DM peer's status emoji as an image when image
+	// mode is on (SetEmojiContext, SetEmojiCustoms).
+	emojiCtx messages.EmojiContext
+
+	// deactivated is the set of user IDs whose DMs the finder offers
+	// only to a search, marked and below every other match, and never
+	// for forwarding. The App owns it: it is published whole and never
+	// written here, and nil treats everyone the same (the option is off).
+	deactivated map[string]bool
+	// unsendable is every deactivated user, whatever the option says:
+	// their DMs are never a forwarding destination, as Slack takes no
+	// messages there. Owned by the App, like deactivated.
+	unsendable map[string]bool
+	// unread is the set of channel IDs the sidebar shows as unread;
+	// they lead the empty-query list. Owned by the App (SetUnread).
+	unread map[string]bool
 }
+
+// SetUnread sets the channel IDs listed before other joined
+// conversations when no query is typed. The map is kept, not copied.
+// An open overlay is refiltered.
+func (m *Model) SetUnread(ids map[string]bool) {
+	m.unread = ids
+	if m.visible {
+		m.filter()
+	}
+}
+
+// SetDeactivatedUsers sets the user IDs whose DMs are offered only to a
+// search; nil offers everyone the same way. The map is kept, not copied,
+// so the caller must not write it afterwards. An open overlay is
+// refiltered.
+func (m *Model) SetDeactivatedUsers(users map[string]bool) {
+	m.deactivated = users
+	if m.visible {
+		m.filter()
+	}
+}
+
+// SetEmojiContext configures drawing DM status emoji as images. The
+// finder caches no rows, so the next View uses it.
+func (m *Model) SetEmojiContext(ctx messages.EmojiContext) {
+	m.emojiCtx = ctx
+}
+
+// SetEmojiCustoms replaces only the workspace custom emoji map, so a
+// custom status emoji that arrives after startup shows its artwork.
+func (m *Model) SetEmojiCustoms(customs map[string]string) {
+	m.emojiCtx.Customs = customs
+}
+
+// SetUnsendableUsers sets the user IDs whose DMs forwarding never offers:
+// every deactivated user, also with the option off. The map is kept, not
+// copied, like SetDeactivatedUsers'. An open overlay is refiltered.
+func (m *Model) SetUnsendableUsers(users map[string]bool) {
+	m.unsendable = users
+	if m.visible {
+		m.filter()
+	}
+}
+
+var _ interface {
+	chrome.Dialog
+	chrome.Clickable
+} = (*Model)(nil)
 
 // New creates a new channel finder.
 func New() Model {
@@ -127,12 +205,12 @@ func (m *Model) extractSynthetic() []core.ChannelFinderItem {
 // outside of a full SetItems refresh (e.g. a live im_created/mpim_open WS
 // event or a Ctrl+N-initiated DM), so it shows up in Ctrl+P immediately
 // instead of waiting for the next workspace activation to pick up
-// WorkspaceContext.FinderItems. LastVisited is preserved from the existing
-// entry when the incoming item doesn't specify one.
+// WorkspaceContext.FinderItems. LastVisited keeps the newer of the existing
+// and incoming visit times.
 func (m *Model) Upsert(item core.ChannelFinderItem) {
 	for i := range m.items {
 		if m.items[i].ID == item.ID {
-			if item.LastVisited == 0 {
+			if item.LastVisited < m.items[i].LastVisited {
 				item.LastVisited = m.items[i].LastVisited
 			}
 			item.Synthetic = m.items[i].Synthetic
@@ -207,10 +285,8 @@ func (m *Model) SetBrowseable(browseable []core.ChannelFinderItem) {
 	}
 }
 
-// listTopOffset is the box-local row of the first list row: top border
-// (1) + top padding (1) + title (1) + input (1) + blank separator (1).
-// Shared by renderBox (implicitly) and ClickRow's hit-testing.
-const listTopOffset = 5
+// listTopOffset is the box-local row of the first list row.
+func listTopOffset() int { return chrome.BodyTop(messages.ChromeStyles(), true) }
 
 // maxVisibleRows is the height of the scroll window for the results list.
 const maxVisibleRows = 10
@@ -228,43 +304,45 @@ func boxWidth(termWidth int) int {
 	return w
 }
 
-// visibleWindow returns the [start, end) slice of m.filtered currently
-// shown in the results list, applying the same scroll-window math the
-// renderer uses so hit-testing and rendering agree.
-func (m *Model) visibleWindow() (int, int) {
-	maxVisible := maxVisibleRows
-	total := len(m.filtered)
-	if maxVisible > total {
-		maxVisible = total
-	}
-	startIdx := 0
-	if m.selected >= maxVisible {
-		startIdx = m.selected - maxVisible + 1
-	}
-	endIdx := startIdx + maxVisible
-	if endIdx > total {
-		endIdx = total
-		startIdx = endIdx - maxVisible
-		if startIdx < 0 {
-			startIdx = 0
-		}
-	}
-	return startIdx, endIdx
-}
-
 // BoxSize returns the outer dimensions of the rendered modal box for the
 // given terminal size. termHeight is unused (this modal's height depends
 // only on its row count) but kept for interface symmetry with overlays
 // whose height is terminal-dependent.
 func (m *Model) BoxSize(termWidth, termHeight int) (int, int) {
-	start, end := m.visibleWindow()
+	start, end := chrome.Window(m.selected, len(m.filtered), maxVisibleRows)
 	nRows := end - start
 	if nRows < 1 {
 		nRows = 1 // empty list still renders one (message/placeholder) row
 	}
+	if m.unreadSeparator(start, end) >= 0 {
+		nRows++
+	}
 	// height = top border + top padding + title + input + blank + rows +
 	// bottom padding + bottom border = nRows + 7.
 	return boxWidth(termWidth), nRows + 7
+}
+
+// unreadSeparator returns the index into m.filtered of the first read
+// row after the unread ones, when a line separates them inside the
+// window [start, end); -1 otherwise. Only the empty-query list groups
+// unread rows, so only it has the line.
+func (m *Model) unreadSeparator(start, end int) int {
+	if m.query != "" || m.forwarding {
+		return -1
+	}
+	seen := false
+	for i, idx := range m.filtered {
+		u := m.unread[m.items[idx].ID]
+		if u {
+			seen = true
+		} else if seen {
+			if i > start && i < end {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
 }
 
 // ClickRow maps a box-local row (localY, 0 = box top border) to a result
@@ -272,11 +350,19 @@ func (m *Model) BoxSize(termWidth, termHeight int) (int, int) {
 // there and returns true; otherwise it returns false. termWidth/termHeight
 // are accepted for interface symmetry and currently unused.
 func (m *Model) ClickRow(termWidth, termHeight, localY int) bool {
-	row := localY - listTopOffset
+	row := localY - listTopOffset()
 	if row < 0 {
 		return false
 	}
-	start, end := m.visibleWindow()
+	start, end := chrome.Window(m.selected, len(m.filtered), maxVisibleRows)
+	if sep := m.unreadSeparator(start, end); sep >= 0 {
+		switch {
+		case row == sep-start:
+			return false
+		case row > sep-start:
+			row--
+		}
+	}
 	if row >= end-start {
 		return false
 	}
@@ -349,7 +435,8 @@ func (m *Model) HandleKey(keyStr string) *ChannelResult {
 
 	case "backspace":
 		if len(m.query) > 0 {
-			m.query = m.query[:len(m.query)-1]
+			_, n := utf8.DecodeLastRuneInString(m.query)
+			m.query = m.query[:len(m.query)-n]
 			m.selected = 0
 			m.filter()
 		}
@@ -357,7 +444,7 @@ func (m *Model) HandleKey(keyStr string) *ChannelResult {
 	}
 
 	// If it's a single printable rune, add to query
-	if len(keyStr) == 1 && keyStr[0] >= 32 && keyStr[0] <= 126 {
+	if r := []rune(keyStr); len(r) == 1 && unicode.IsPrint(r[0]) {
 		m.query += keyStr
 		m.selected = 0
 		m.filter()
@@ -369,10 +456,13 @@ func (m *Model) HandleKey(keyStr string) *ChannelResult {
 // filter rebuilds the filtered list based on the current query.
 //
 // Ranking precedence (most significant first):
+//  0. A DM with a deactivated user is left out under empty-query and, with
+//     a query, comes after every other match.
 //  1. Synthetic destinations (e.g. Threads view) under empty-query — pinned
 //     to the top so non-channel views are always discoverable. With a query,
 //     synthetic items rank by name match like everything else.
-//  2. Joined (members of the channel/DM come before non-members)
+//  2. Joined (members of the channel/DM come before non-members), then,
+//     under empty-query only, unread (SetUnread) before read
 //  3. Match tier: prefix > substring > subsequence (only when querying)
 //  4. LastVisited DESC (recency of user's last visit)
 //  5. Subsequence score DESC (only relevant in the subsequence tier)
@@ -397,6 +487,15 @@ func (m *Model) filter() {
 	idxs := make([]int, 0, len(m.items))
 	for i, item := range m.items {
 		if m.forwarding && (!item.Joined || item.Synthetic) {
+			continue
+		}
+		// A deactivated DM is found only by searching for it, and is
+		// never a forwarding destination: Slack takes no messages there,
+		// whether or not the option hides it.
+		if strings.TrimSpace(q) == "" && m.isDeactivated(item) {
+			continue
+		}
+		if m.forwarding && core.IsHiddenPeerConversation(item.Type, item.DMUserID, m.unsendable) {
 			continue
 		}
 		idxs = append(idxs, i)
@@ -434,6 +533,10 @@ func (m *Model) filter() {
 	sort.SliceStable(matches, func(i, j int) bool {
 		ai, bi := matches[i].idx, matches[j].idx
 		a, b := m.items[ai], m.items[bi]
+		// 0. A deactivated DM after every other match.
+		if ad, bd := m.isDeactivated(a), m.isDeactivated(b); ad != bd {
+			return bd
+		}
 		// 1. Joined first.
 		if a.Joined != b.Joined {
 			return a.Joined
@@ -462,6 +565,11 @@ func (m *Model) filter() {
 	for i, mm := range matches {
 		m.filtered[i] = mm.idx
 	}
+}
+
+// isDeactivated reports whether item is a DM with a deactivated user.
+func (m *Model) isDeactivated(item core.ChannelFinderItem) bool {
+	return core.IsHiddenPeerConversation(item.Type, item.DMUserID, m.deactivated)
 }
 
 // typeRank returns a sort key for an item: lower comes first. 1:1 DMs
@@ -529,15 +637,25 @@ func isSeparator(r rune) bool {
 }
 
 // lessNoQuery reports whether item a should sort before item b when no
-// search query is active. Order: Synthetic DESC (pinned top), Joined DESC,
-// LastVisited DESC, typeRank ASC, Name ASC (case-insensitive).
+// search query is active. Order: Synthetic DESC (pinned top, and within
+// that group the order they were registered — Threads, then Drafts),
+// Joined DESC, unread DESC (not when forwarding), LastVisited DESC,
+// typeRank ASC, Name ASC (case-insensitive).
 func (m *Model) lessNoQuery(ai, bi int) bool {
 	a, b := m.items[ai], m.items[bi]
 	if a.Synthetic != b.Synthetic {
 		return a.Synthetic
 	}
+	// A tie, so the stable sort keeps the order they were registered in
+	// (Threads, then Drafts). Name order would put Drafts first.
+	if a.Synthetic {
+		return false
+	}
 	if a.Joined != b.Joined {
 		return a.Joined
+	}
+	if au, bu := m.unread[a.ID], m.unread[b.ID]; au != bu && !m.forwarding {
+		return au
 	}
 	if a.LastVisited != b.LastVisited {
 		return a.LastVisited > b.LastVisited
@@ -571,83 +689,25 @@ func (m Model) renderBox(termWidth int) string {
 	if !m.visible {
 		return ""
 	}
-
-	// Overlay dimensions
+	s := messages.ChromeStyles()
 	overlayWidth := boxWidth(termWidth)
 	innerWidth := overlayWidth - 4 // border + padding
 
 	// All inner spans share the modal bg so the dimmed app behind the
 	// overlay doesn't bleed through where individual styled fragments end.
-	bg := styles.Background
+	bg := styles.ThemeBackground()
 
-	// Title
 	titleText := "Switch Channel"
 	if m.forwarding {
 		titleText = "Forward message to…"
 	}
-	title := lipgloss.NewStyle().
-		Bold(true).
-		Background(bg).
-		Foreground(styles.Primary).
-		Render(titleText)
 
-	// Query input with blue left border
-	var inputText string
-	if m.query == "" {
-		placeholder := lipgloss.NewStyle().Background(bg).Foreground(styles.TextMuted).Render("Type to filter...")
-		inputText = "█ " + placeholder
-	} else {
-		inputText = m.query + "█"
-	}
-	input := lipgloss.NewStyle().
-		BorderStyle(lipgloss.Border{Left: "▌"}).
-		BorderLeft(true).
-		BorderForeground(styles.Primary).
-		BorderBackground(bg).
-		PaddingLeft(1).
-		Background(bg).
-		Foreground(styles.TextPrimary).
-		Render(inputText)
+	start, end := chrome.Window(m.selected, len(m.filtered), maxVisibleRows)
+	list := chrome.List{Start: start, End: end, Total: len(m.filtered)}
+	contentWidth := list.ContentWidth(innerWidth)
 
-	// Results (max 10). Scroll window shared with ClickRow hit-testing.
-	total := len(m.filtered)
-	startIdx, endIdx := m.visibleWindow()
-	maxVisible := endIdx - startIdx
-
-	// Scrollbar: shown only when the list overflows the visible window. We
-	// reserve one column on the right; the row content shrinks by 1 to make
-	// room. Thumb size and position are proportional so users see at a
-	// glance how much more content is above/below the visible window.
-	showScrollbar := total > maxVisible
-	contentWidth := innerWidth - 1 // 1 col indicator/space prefix
-	if showScrollbar {
-		contentWidth-- // 1 col for the scrollbar gutter
-	}
-
-	var thumbStart, thumbEnd int
-	if showScrollbar {
-		thumbHeight := maxVisible * maxVisible / total
-		if thumbHeight < 1 {
-			thumbHeight = 1
-		}
-		denom := total - maxVisible
-		if denom < 1 {
-			denom = 1
-		}
-		thumbStart = startIdx * (maxVisible - thumbHeight) / denom
-		if thumbStart < 0 {
-			thumbStart = 0
-		}
-		if thumbStart > maxVisible-thumbHeight {
-			thumbStart = maxVisible - thumbHeight
-		}
-		thumbEnd = thumbStart + thumbHeight
-	}
-	thumbStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.Primary)
-	trackStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.Border)
-
-	var resultRows []string
-	for i := startIdx; i < endIdx; i++ {
+	rows := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
 		idx := m.filtered[i]
 		item := m.items[idx]
 		st := m.statuses[item.ID]
@@ -659,7 +719,24 @@ func (m Model) renderBox(termWidth int) string {
 		// ANSI reset (\x1b[0m) would drop the outer foreground / faint
 		// attributes for everything after it, defeating the dim treatment.
 		var prefix, name string
-		if item.Joined {
+		// image is the status emoji placement, imageStyle the name's
+		// style it is drawn in (for the row background under it).
+		var image string
+		var imageStyle lipgloss.Style
+		switch {
+		case m.isDeactivated(item):
+			// Dim like a non-joined channel, with no presence or
+			// status, and a tag after the name. The tag is charged to
+			// the name's budget so a long name truncates first.
+			dim := lipgloss.NewStyle().Background(bg).Foreground(nonJoinedColor)
+			prefix = dim.Render("○")
+			label := item.Name
+			nameBudget := max(contentWidth-lipgloss.Width(prefix)-1-len(deactivatedTag)-1, 1)
+			if lipgloss.Width(label) > nameBudget {
+				label = truncate.StringWithTail(label, uint(nameBudget), "…")
+			}
+			name = dim.Render(label) + dim.Render(" ") + dim.Italic(true).Render(deactivatedTag)
+		case item.Joined:
 			prefix = channelPrefix(item, st)
 			nameStyle := lipgloss.NewStyle().Background(bg).Foreground(styles.TextPrimary)
 			if isSelected {
@@ -668,11 +745,22 @@ func (m Model) renderBox(termWidth int) string {
 			// Charge the status glyph to the name's own truncation
 			// budget (like the sidebar's buildCache) so a long name
 			// truncates before the glyph is lost.
+			// In image mode the emoji is drawn as an image, charged its
+			// cell footprint and appended after every truncation below,
+			// so truncation never cuts it. Its upload fires here: the
+			// finder renders every frame and caches nothing.
 			label := item.Name
 			glyph := st.Glyph(time.Now())
 			glyphCells := 0
 			if glyph != "" {
 				glyphCells = 1 + st.GlyphWidth(time.Now())
+				if placed, flush, ok := m.emojiCtx.PlaceShortcode(st.GlyphShortcode(time.Now())); ok {
+					image = placed
+					glyphCells = 1 + m.emojiCtx.ImageCells()
+					if flush != nil {
+						_ = flush(imgpkg.KittyOutput)
+					}
+				}
 			}
 			nameBudget := contentWidth - lipgloss.Width(prefix) - 1 - glyphCells
 			if nameBudget < 1 {
@@ -681,11 +769,12 @@ func (m Model) renderBox(termWidth int) string {
 			if lipgloss.Width(label) > nameBudget {
 				label = truncate.StringWithTail(label, uint(nameBudget), "…")
 			}
-			if glyph != "" {
+			if glyph != "" && image == "" {
 				label += " " + glyph
 			}
 			name = nameStyle.Render(label)
-		} else {
+			imageStyle = nameStyle
+		default:
 			// Non-joined: dim grey for everything, including the prefix.
 			dim := lipgloss.NewStyle().Background(bg).Foreground(nonJoinedColor)
 			prefix = dim.Render("#")
@@ -694,62 +783,41 @@ func (m Model) renderBox(termWidth int) string {
 
 		line := prefix + " " + name
 		// Backstop for the non-joined branch; the joined branch above
-		// already budgets to fit.
-		if lipgloss.Width(line) > contentWidth {
-			line = truncate.StringWithTail(line, uint(contentWidth), "…")
+		// already budgets to fit. An image is appended after it, in
+		// the room left for it.
+		lineWidth := contentWidth
+		if image != "" {
+			lineWidth = max(contentWidth-1-m.emojiCtx.ImageCells(), 0)
+		}
+		if lipgloss.Width(line) > lineWidth {
+			line = truncate.StringWithTail(line, uint(lineWidth), "…")
+		}
+		if image != "" {
+			line += imageStyle.Render(" " + image)
 		}
 		// Right-pad with spaces to fill the row.
 		if pad := contentWidth - lipgloss.Width(line); pad > 0 {
 			line += strings.Repeat(" ", pad)
 		}
 
-		var row string
-		if isSelected {
-			indicator := lipgloss.NewStyle().Background(bg).Foreground(styles.Accent).Render("▌")
-			row = indicator + line
-		} else {
-			row = " " + line
-		}
-
-		if showScrollbar {
-			rel := i - startIdx
-			if rel >= thumbStart && rel < thumbEnd {
-				row += thumbStyle.Render("\u2588") // █ thumb
-			} else {
-				row += trackStyle.Render("\u2502") // │ track
-			}
-		}
-		resultRows = append(resultRows, row)
+		rows = append(rows, line)
 	}
 
-	if len(m.filtered) == 0 && m.query != "" {
-		noResults := lipgloss.NewStyle().
-			Background(bg).
-			Foreground(styles.TextMuted).
-			Italic(true).
-			Render("No matching channels")
-		resultRows = append(resultRows, noResults)
+	body := list.Rows(s, m.selected, rows)
+	if sep := m.unreadSeparator(start, end); sep >= 0 {
+		line := " " + lipgloss.NewStyle().Background(bg).Foreground(styles.Border).
+			Render(strings.Repeat("─", contentWidth)) + list.Gutter(s, sep)
+		body = slices.Insert(body, sep-start, line)
 	}
-
-	// Compose the overlay content
-	content := title + "\n" + input + "\n\n" + strings.Join(resultRows, "\n")
-
-	// Re-paint modal bg+fg after every ANSI reset emitted by inner styled
-	// spans (channelPrefix glyphs, name fragments, etc.). Without this,
-	// trailing spaces and adjacent unstyled cells inherit the dimmed app
-	// behind the overlay, producing visible "highlight boxes" behind
-	// the styled text on the row.
-	content = messages.ReapplyBgAfterResets(content, messages.BgANSI()+messages.FgANSI())
-
-	// Wrap in a bordered box
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(styles.Primary).
-		BorderBackground(bg).
-		Background(bg).
-		Padding(1, 1).
-		Width(overlayWidth).
-		Render(content)
+	f := chrome.Frame{
+		Title: titleText,
+		Input: chrome.FilterInput(s, m.query, "Type to filter..."),
+		Body:  body,
+	}
+	if m.query != "" {
+		f.Empty = "No matching channels"
+	}
+	return f.Render(s, overlayWidth)
 }
 
 // channelPrefix returns the display prefix for a channel type. st is
@@ -765,6 +833,9 @@ func channelPrefix(item core.ChannelFinderItem, st peerstatus.Status) string {
 		// around it. Accent color keeps it visually distinct without
 		// double-width.
 		return lipgloss.NewStyle().Foreground(styles.Accent).Render("⚑")
+	case "drafts":
+		// The same single-cell pencil the sidebar's Drafts row uses.
+		return lipgloss.NewStyle().Foreground(styles.Accent).Render("✎")
 	case "private":
 		return lipgloss.NewStyle().Foreground(styles.Warning).Render("◆")
 	case "dm":

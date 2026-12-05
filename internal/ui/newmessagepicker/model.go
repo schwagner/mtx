@@ -8,6 +8,19 @@
 // is responsible for dispatching the conversations.open call.
 package newmessagepicker
 
+import (
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/schwagner/mtx/internal/bubbles/chrome"
+	"github.com/schwagner/mtx/internal/ui/messages"
+)
+
+var _ interface {
+	chrome.Dialog
+	chrome.Clickable
+} = (*Model)(nil)
+
 // MaxRecipients is Slack's hard cap on the number of OTHER users in
 // a multi-person direct message (MPIM). Slack itself caps total
 // MPIM participants at 9, so up to 8 other users plus self.
@@ -99,9 +112,8 @@ func (m Model) IsVisible() bool {
 	return m.visible
 }
 
-// listTopOffset is the box-local row of the first result row: top border
-// (1) + top padding (1) + title (1) + To-input (1) + blank separator (1).
-const listTopOffset = 5
+// listTopOffset is the box-local row of the first result row.
+func listTopOffset() int { return chrome.BodyTop(messages.ChromeStyles(), true) }
 
 // maxVisibleRows is the height of the results scroll window.
 const maxVisibleRows = 10
@@ -118,39 +130,16 @@ func boxWidth(termWidth int) int {
 	return w
 }
 
-// visibleWindow returns the [start, end) slice of m.filtered currently
-// shown, using the same scroll math as renderResultRows.
-func (m *Model) visibleWindow() (int, int) {
-	total := len(m.filtered)
-	visible := maxVisibleRows
-	if visible > total {
-		visible = total
-	}
-	startIdx := 0
-	if m.highlight >= visible {
-		startIdx = m.highlight - visible + 1
-	}
-	endIdx := startIdx + visible
-	if endIdx > total {
-		endIdx = total
-		startIdx = endIdx - visible
-		if startIdx < 0 {
-			startIdx = 0
-		}
-	}
-	return startIdx, endIdx
-}
-
 // ClickRow moves the highlight cursor to the result row at box-local
 // localY and returns true when the click lands on a visible row. Unlike
 // the single-select finders this only moves the cursor; the caller
 // synthesizes a toggle (Space) so multi-select semantics are preserved.
 func (m *Model) ClickRow(termWidth, termHeight, localY int) bool {
-	row := localY - listTopOffset
+	row := localY - listTopOffset()
 	if row < 0 {
 		return false
 	}
-	start, end := m.visibleWindow()
+	start, end := chrome.Window(m.highlight, len(m.filtered), maxVisibleRows)
 	if row >= end-start {
 		return false
 	}
@@ -169,7 +158,7 @@ func (m *Model) setQuery(q string) {
 // HandleKey processes a single key event. The string form mirrors the
 // other picker packages (channelfinder, mentionpicker): "up", "down",
 // "ctrl+n", "ctrl+p", "backspace", "esc", "enter", "tab", " ", or
-// any single printable ASCII character.
+// any single printable character.
 //
 // Returns a non-nil Result when the user submits the picker; the
 // caller (the mode handler) closes the picker and dispatches the
@@ -202,8 +191,9 @@ func (m *Model) HandleKey(keyStr string) *Result {
 		return nil
 	}
 
-	// Single printable ASCII rune -> append to query.
-	if len(keyStr) == 1 && keyStr[0] >= 33 && keyStr[0] <= 126 {
+	// Single printable rune -> append to query. Space never gets here:
+	// the switch above takes it as toggle-selection.
+	if r := []rune(keyStr); len(r) == 1 && unicode.IsPrint(r[0]) {
 		m.query += keyStr
 		m.highlight = 0
 		m.filter()
@@ -244,7 +234,8 @@ func (m *Model) toggleHighlightedSelection() {
 // reaching for the mouse.
 func (m *Model) handleBackspace() {
 	if len(m.query) > 0 {
-		m.query = m.query[:len(m.query)-1]
+		_, n := utf8.DecodeLastRuneInString(m.query)
+		m.query = m.query[:len(m.query)-n]
 		m.highlight = 0
 		m.filter()
 		return

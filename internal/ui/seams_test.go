@@ -123,14 +123,15 @@ func TestSeam_TypingSendsForActiveChannel(t *testing.T) {
 
 func TestSeam_ThemeSwitcherSavesChoice(t *testing.T) {
 	t.Cleanup(func() { styles.Apply("dark", config.Theme{}) })
-	a := newTestApp(t)
+	a := newTestApp(t, withActiveTeam("T1"))
 	type save struct {
-		name  string
-		scope core.ThemeScope
+		teamID string
+		name   string
+		scope  core.ThemeScope
 	}
 	var saves []save
-	wireThemeSaver(a, func(name string, scope core.ThemeScope) {
-		saves = append(saves, save{name, scope})
+	wireThemeSaver(a, func(teamID, name string, scope core.ThemeScope) {
+		saves = append(saves, save{teamID, name, scope})
 	})
 	a.SetThemeItems([]string{"dracula", "nord"})
 	a.themeSwitcher.OpenWithScope(themeswitcher.ScopeWorkspace, "")
@@ -138,7 +139,7 @@ func TestSeam_ThemeSwitcherSavesChoice(t *testing.T) {
 
 	_ = dispatchModeKey(a, keyCode(tea.KeyEnter))
 
-	want := []save{{"dracula", themeswitcher.ScopeWorkspace}}
+	want := []save{{"T1", "dracula", themeswitcher.ScopeWorkspace}}
 	if !reflect.DeepEqual(saves, want) {
 		t.Errorf("theme saves = %+v, want %+v", saves, want)
 	}
@@ -249,7 +250,9 @@ func TestSeam_UploadUnwiredToasts(t *testing.T) {
 	a.compose.AddAttachment(core.PendingAttachment{Filename: "a.png", Bytes: []byte("png"), Size: 3})
 
 	cmd := a.handleInsertMode(tea.KeyPressMsg{Code: tea.KeyEnter})
-	firstBatchCmd(t, cmd)
+	if cmd == nil {
+		t.Error("cmd = nil, want the toast-clear tick")
+	}
 
 	if got := statusbarText(a); !strings.Contains(got, "Cannot upload: no active channel") {
 		t.Errorf("status bar = %q, want the cannot-upload toast", got)
@@ -331,7 +334,7 @@ func TestSeam_UnreadStateFeedsTitleAndStatusReport(t *testing.T) {
 		ws, title     string
 	}
 	var reports []report
-	wireStatusReporter(a, func(unread, other int, ws, title string) {
+	wireStatusReporter(a, func(unread, other, _ int, ws, title string) {
 		reports = append(reports, report{unread, other, ws, title})
 	})
 	a.activeTeamID = "T1"
@@ -576,8 +579,8 @@ func TestSeam_DownloadUnwiredToasts(t *testing.T) {
 
 	msg := a.downloadFileCmd(messages.Attachment{Name: "doc.pdf", DownloadURL: "https://files.example/doc.pdf"})()
 
-	if msg != (ToastMsg{Text: "File downloads unavailable"}) {
-		t.Errorf("cmd() = %#v, want the unavailable toast", msg)
+	if msg != (downloadFileResultMsg{Name: "doc.pdf", Text: "File downloads unavailable", Failed: true}) {
+		t.Errorf("cmd() = %#v, want the unavailable download result", msg)
 	}
 }
 
@@ -888,15 +891,11 @@ func TestSeam_EditorResultReplacesDraft(t *testing.T) {
 			a := newTestApp(t, withActiveChannel("C1"))
 			wireEditor(a, []string{"true"})
 			a.compose.SetValue("old")
-			a.compose.SetEditingExternally(true)
 
-			a.Update(EditorFinishedMsg{Panel: PanelMessages, Path: path, Err: tc.err})
+			a.Update(ComposeEditorFinishedMsg{Panel: PanelMessages, Path: path, Err: tc.err})
 
 			if got := a.compose.Value(); got != "edited" {
 				t.Errorf("compose = %q, want the edited draft", got)
-			}
-			if a.compose.EditingExternally() {
-				t.Error("compose still locked")
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Errorf("temp draft left behind: %v", err)
@@ -918,7 +917,7 @@ func TestSeam_EditorUnreadableDraftKeepsCompose(t *testing.T) {
 	a.compose.SetValue("old")
 	a.compose.SetEditingExternally(true)
 
-	a.Update(EditorFinishedMsg{Panel: PanelMessages, Path: filepath.Join(t.TempDir(), "gone.md")})
+	a.Update(ComposeEditorFinishedMsg{Panel: PanelMessages, Path: filepath.Join(t.TempDir(), "gone.md")})
 
 	if got := a.compose.Value(); got != "old" {
 		t.Errorf("compose = %q, want the draft kept", got)

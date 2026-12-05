@@ -44,10 +44,6 @@ import (
 // plain-click finalization: if a plain click landed on a message, that
 // message's thread is opened (mirrors the Enter keypress).
 //
-// link is the URL of the hyperlink under the press, if any. A plain
-// click on a link opens it instead of selecting/opening the message;
-// a drag that starts on a link still selects text.
-//
 // autoScrollActive is the once-claim guard for the edge-autoscroll
 // tea.Tick chain; ClaimAutoScroll returns true exactly once until
 // ClearAutoScroll resets it.
@@ -68,7 +64,6 @@ type dragState struct {
 	moved            bool
 	autoScrollActive bool
 	clickedMessage   bool
-	link             string
 
 	pendingX, pendingY int
 	hasPending         bool
@@ -104,9 +99,6 @@ func (d *dragState) Begin(panel Panel, px, py int) {
 // PanelMessages.
 func (d *dragState) SetClickedMessage(b bool) { d.clickedMessage = b }
 
-// SetLink records the hyperlink under the press ("" for none).
-func (d *dragState) SetLink(url string) { d.link = url }
-
 // Extend updates the cursor position to (px, py) and marks the drag
 // as moved. If panel doesn't match the originating drag panel, the
 // position is clamped to the previous lastX/lastY (pinning extension
@@ -139,11 +131,10 @@ func (d *dragState) ClearAutoScroll() { d.autoScrollActive = false }
 
 // Finish returns the captured release context and resets the state
 // to idle. Called from MouseReleaseMsg.
-func (d *dragState) Finish() (moved bool, panel Panel, clickedMessage bool, link string) {
+func (d *dragState) Finish() (moved bool, panel Panel, clickedMessage bool) {
 	moved = d.moved
 	panel = d.panel
 	clickedMessage = d.clickedMessage
-	link = d.link
 	*d = dragState{}
 	return
 }
@@ -211,6 +202,14 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		if m.Button != tea.MouseLeft {
 			return nil, true
 		}
+		if a.mode == ModeAppView {
+			// A dialog's text selection is not a pane drag: the modal
+			// owns its own body coordinates.
+			if a.appView.Selecting() {
+				a.extendAppViewSelection(m.X, m.Y)
+			}
+			return nil, true
+		}
 		if !d.IsActive() {
 			return nil, true
 		}
@@ -239,11 +238,8 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		// keeping it inline preserves edge-drag responsiveness even
 		// when the user is moving slowly (one motion event per cell).
 		var hint int
-		switch d.Panel() {
-		case PanelMessages:
-			hint = a.messagepane.ScrollHintForDrag(py)
-		case PanelThread:
-			hint = a.threadPanel.ScrollHintForDrag(py)
+		if p := a.contentPaneFor(d.Panel()); p != nil {
+			hint = p.ScrollHintForDrag(py)
 		}
 		var cmds []tea.Cmd
 		if hint != 0 && d.ClaimAutoScroll() {
@@ -277,11 +273,8 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		}
 		d.hasPending = false
 		px, py := d.pendingX, d.pendingY
-		switch d.Panel() {
-		case PanelMessages:
-			a.messagepane.ExtendSelectionAt(py, px)
-		case PanelThread:
-			a.threadPanel.ExtendSelectionAt(py, px)
+		if p := a.contentPaneFor(d.Panel()); p != nil {
+			p.ExtendSelectionAt(py, px)
 		}
 		return nil, true
 
@@ -295,11 +288,8 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		}
 		lastX, lastY := d.LastPos()
 		var hint int
-		switch d.Panel() {
-		case PanelMessages:
-			hint = a.messagepane.ScrollHintForDrag(lastY)
-		case PanelThread:
-			hint = a.threadPanel.ScrollHintForDrag(lastY)
+		if p := a.contentPaneFor(d.Panel()); p != nil {
+			hint = p.ScrollHintForDrag(lastY)
 		}
 		if hint == 0 {
 			// Cursor left the edge -- stop ticking. Re-entering the
@@ -307,27 +297,25 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 			d.ClearAutoScroll()
 			return nil, true
 		}
-		switch d.Panel() {
-		case PanelMessages:
+		if p := a.contentPaneFor(d.Panel()); p != nil {
 			if hint < 0 {
-				a.messagepane.ScrollUp(1)
+				p.ScrollUp(1)
 			} else {
-				a.messagepane.ScrollDown(1)
+				p.ScrollDown(1)
 			}
-			a.messagepane.ExtendSelectionAt(lastY, lastX)
-		case PanelThread:
-			if hint < 0 {
-				a.threadPanel.ScrollUp(1)
-			} else {
-				a.threadPanel.ScrollDown(1)
-			}
-			a.threadPanel.ExtendSelectionAt(lastY, lastX)
+			p.ExtendSelectionAt(lastY, lastX)
 		}
 		// Schedule the next tick. autoScrollActive remains true.
 		return autoScrollTickCmd(), true
 
 	case tea.MouseReleaseMsg:
 		_ = m
+		if a.mode == ModeAppView {
+			if a.appView.Selecting() {
+				return a.copyAppViewSelection(), true
+			}
+			return nil, true
+		}
 		if !d.IsActive() {
 			return nil, true
 		}
@@ -337,35 +325,23 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 		// cursor position even if motionFlushTickMsg has not fired
 		// since the last MouseMotionMsg.
 		if d.hasPending {
-			switch d.Panel() {
-			case PanelMessages:
-				a.messagepane.ExtendSelectionAt(d.pendingY, d.pendingX)
-			case PanelThread:
-				a.threadPanel.ExtendSelectionAt(d.pendingY, d.pendingX)
+			if p := a.contentPaneFor(d.Panel()); p != nil {
+				p.ExtendSelectionAt(d.pendingY, d.pendingX)
 			}
 			d.hasPending = false
 		}
-		moved, panel, clickedMessage, link := d.Finish()
-		if !moved && link != "" {
-			// Plain click on a hyperlink: open it, through the same
-			// route as the `o` key.
-			switch panel {
-			case PanelMessages:
-				a.messagepane.ClearSelection()
-			case PanelThread:
-				a.threadPanel.ClearSelection()
-			}
-			return func() tea.Msg { return OpenLinkMsg{URL: link} }, true
-		}
+		moved, panel, clickedMessage := d.Finish()
 		if !moved {
 			// Plain click -- drop any previous pinned selection.
 			switch panel {
 			case PanelMessages:
 				a.messagepane.ClearSelection()
 				// Treat a click on a real message row as Enter:
-				// open that message's thread. Clicks that missed
-				// (chrome, empty space) leave the panel as-is.
-				if clickedMessage {
+				// open that message's thread, unless
+				// click_opens_thread is off (the click has already
+				// selected the row). Clicks that missed (chrome,
+				// empty space) leave the panel as-is.
+				if clickedMessage && a.clickOpensThread {
 					if cmd := a.openThreadForSelectedMessage(); cmd != nil {
 						return cmd, true
 					}
@@ -379,11 +355,8 @@ func (d *dragState) Handle(a *App, msg tea.Msg) (tea.Cmd, bool) {
 			text string
 			ok   bool
 		)
-		switch panel {
-		case PanelMessages:
-			text, ok = a.messagepane.EndSelection()
-		case PanelThread:
-			text, ok = a.threadPanel.EndSelection()
+		if p := a.contentPaneFor(panel); p != nil {
+			text, ok = p.EndSelection()
 		}
 		if !(ok && text != "") {
 			return nil, true
