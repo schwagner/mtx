@@ -219,14 +219,7 @@ func run() error {
 	}
 
 	app := ui.NewApp()
-	applyUISettings(app, uiSettings{
-		TimestampFormat:  cfg.Appearance.TimestampFormat,
-		TypingIndicators: cfg.Animations.TypingIndicators,
-		StaleAfter:       time.Duration(cfg.Sidebar.HideInactiveAfterDays) * 24 * time.Hour,
-		MouseWheelLines:  cfg.Appearance.MouseWheelLines,
-		ColoredUsernames: cfg.Appearance.ColoredUsernames,
-		ThemeOverrides:   cfg.Theme,
-	})
+	applyUISettings(app, uiSettingsFromConfig(cfg))
 	images := setupImages(cfg, app, b)
 	app.SetClipboardAvailable(clipboardOK)
 	app.SetClipboardWriter(newClipboardWriter(runtime.GOOS, os.Getenv, writeMacOSClipboard))
